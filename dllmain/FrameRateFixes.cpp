@@ -379,11 +379,68 @@ struct HitSoundOnce
 	}
 };
 
+// Same idea for sound calls that are found by their pushed arguments (bank + cue) instead of one known call site: the locked
+// door rattle and the ladder kick/fall sounds. Each call site gets its own once-per-animation-frame state, keyed by the
+// return address. Only call sites that call the sound queue function with exactly six arguments are touched.
+struct SiteGuardState { uintptr_t ret; uint32_t lastFrame; int lastCue; };
+static SiteGuardState s_siteGuards[64];
+static int s_siteGuardCount = 0;
+static SeQueueFn s_siteGuardOrig = nullptr;
+
+static int __cdecl SiteGuard_Hook(int a1, int a2, int a3, int a4, int a5, int a6)
+{
+	const uintptr_t ret = (uintptr_t)_ReturnAddress();
+	SiteGuardState* st = nullptr;
+	for (int i = 0; i < s_siteGuardCount; i++)
+		if (s_siteGuards[i].ret == ret) { st = &s_siteGuards[i]; break; }
+
+	if (st && re4t::cfg->bFixSoundRepeat)
+	{
+		const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+		const uint32_t window = CurrentFrameRate() / 30;
+		if (window > 1 && st->lastCue == a2 && frame > st->lastFrame && frame - st->lastFrame < window)
+			return 0;
+		st->lastFrame = frame;
+		st->lastCue = a2;
+	}
+	return s_siteGuardOrig(a1, a2, a3, a4, a5, a6);
+}
+
+static void SiteGuard_Install(const char* name, const char* pat, int callOffset)
+{
+	auto pattern = hook::pattern(pat);
+	int applied = 0;
+	pattern.for_each_result([&](hook::pattern_match match) {
+		uint8_t* call = match.get<uint8_t>(callOffset);
+		if (*call != 0xE8 || s_siteGuardCount >= 64)
+			return;
+		SeQueueFn dest = (SeQueueFn)injector::GetBranchDestination(call).as_int();
+		if (!s_siteGuardOrig)
+			s_siteGuardOrig = HitSoundOnce<0>::orig; // the queue function's thunk, found through the door kick call
+		if (!s_siteGuardOrig || dest != s_siteGuardOrig)
+			return;
+		s_siteGuards[s_siteGuardCount++] = { (uintptr_t)(call + 5), 0, -1 };
+		injector::MakeCALL(call, SiteGuard_Hook, true);
+		applied++;
+	});
+	spd::log()->info("SiteGuard {} -> {} call site(s) guarded", name, applied);
+}
+
 static void HitSoundOnce_Install()
 {
 	HitSoundOnce<0>::Install("door kick", "E8 ? ? ? ? 83 C4 18 80 BF FF 00 00 00 00");
 	HitSoundOnce<1>::Install("player kick A", "E8 ? ? ? ? 83 C4 18 0F B6 C3 48");
 	HitSoundOnce<2>::Install("player kick B", "E8 ? ? ? ? D9 E8 83 C4 18 D8 9E 90");
+
+	// Locked door rattle (bank 6, cue 0x5D), queued every tick of its animation window
+	SiteGuard_Install("locked door", "6A 5D 6A 06 E8 ? ? ? ? 83 C4 18 C7 86 FC 00 00 00 01 05 00 00", 4);
+	// The sound just before it in the same door routine (bank 1), also queued every tick
+	SiteGuard_Install("locked door knock", "6A 01 E8 ? ? ? ? 83 C4 18 83 BE 34 08 00 00 00", 2);
+	// Ladder kick / fall sounds (bank 6, cues 0x40, 0x42, 0x43, 0x44)
+	SiteGuard_Install("ladder 0x40", "6A 40 6A 06 E8 ? ? ? ?", 4);
+	SiteGuard_Install("ladder 0x42", "6A 42 6A 06 E8 ? ? ? ?", 4);
+	SiteGuard_Install("ladder 0x43", "6A 43 6A 06 E8 ? ? ? ?", 4);
+	SiteGuard_Install("ladder 0x44", "6A 44 6A 06 E8 ? ? ? ?", 4);
 }
 
 // Trace (VerboseLog): who queues sounds, with their bank and cue. Transparent: it saves all registers, logs, and jumps to the
