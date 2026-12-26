@@ -129,6 +129,68 @@ static void BinocularZoomFix()
 	prevT = newT;
 }
 
+// Binocular aiming speed.
+// While the binoculars are up, the camera class at CamCtrl + 0x490 turns the view by a per-tick step computed from the
+// stick (code around 0x598C00). The step is added to the aim angles (+0x100 vertical, +0x104 horizontal) and also turns the
+// camera direction, and none of it is scaled for the frame rate, so at 60/120 FPS panning was 2x/4x as fast and the view
+// could leave the angle limits. We scale the step by the frame time right where it is added to the angle, before it is
+// clamped to the limits and before it rotates the camera direction.
+static bool BinocularAimActive()
+{
+	if (!CamCtrl || !re4t::cfg->bFixBinocularZoomSpeed || GlobalPtr()->deltaTime_70 >= 0.999f)
+		return false;
+
+	const float t = *(float*)((uint8_t*)CamCtrl + 0x5B4);
+	const float fovy = CamCtrl->Camera_60.CamPoint_A4.Fovy_1C;
+	return t >= 0.0f && t <= 1.0f && std::fabs(fovy - (45.0f - 42.0f * t)) < 0.05f;
+}
+
+static void BinocularAimSpeedFix()
+{
+	struct HorizontalStep
+	{
+		void operator()(injector::reg_pack& regs)
+		{
+			float* step = (float*)(regs.ebp - 0x14);
+			if (BinocularAimActive())
+				*step *= GlobalPtr()->deltaTime_70;
+			float sum = *step + *(float*)(regs.esi + 0x104);
+			_asm {fld sum}
+		}
+	};
+
+	struct VerticalStep
+	{
+		void operator()(injector::reg_pack& regs)
+		{
+			float* step = (float*)(regs.ebp - 0x14);
+			if (BinocularAimActive())
+				*step *= GlobalPtr()->deltaTime_70;
+			float sum = *(float*)(regs.esi + 0x100) + *step;
+			_asm {fld sum}
+		}
+	};
+
+	// flds -0x14(%ebp); fadds 0x104(%esi); flds 0x110(%esi) ... (two input paths use this)
+	auto pattern = hook::pattern("D9 45 EC D8 86 04 01 00 00 D9 86 10 01 00 00 D8 D9");
+	if (pattern.size() == 2)
+	{
+		injector::MakeInline<HorizontalStep>(pattern.get(0).get<uint8_t>(0), pattern.get(0).get<uint8_t>(9));
+		injector::MakeInline<HorizontalStep>(pattern.get(1).get<uint8_t>(0), pattern.get(1).get<uint8_t>(9));
+	}
+	else
+		spd::log()->info("{} -> horizontal step pattern not found ({} matches)", __FUNCTION__, pattern.size());
+
+	// flds 0x100(%esi); fadds -0x14(%ebp); flds 0x10c(%esi) ...
+	pattern = hook::pattern("D9 86 00 01 00 00 D8 45 EC D9 86 0C 01 00 00 D8 D9");
+	if (pattern.size() == 1)
+		injector::MakeInline<VerticalStep>(pattern.get(0).get<uint8_t>(0), pattern.get(0).get<uint8_t>(9));
+	else
+		spd::log()->info("{} -> vertical step pattern not found ({} matches)", __FUNCTION__, pattern.size());
+
+	spd::log()->info("{} -> binocular aim speed fix applied", __FUNCTION__);
+}
+
 // Debug: find the code that raises the animation event flag (the player's Motion_1D8.Seq_old_B0, which the footstep and
 // other event code reads and clears) by write-protecting the memory page it sits on and catching the faults.
 static uint8_t* s_evPage = nullptr;
@@ -186,7 +248,7 @@ static LONG CALLBACK EventWatch_Handler(EXCEPTION_POINTERS* ep)
 		s_evStepping = false;
 		ep->ContextRecord->EFlags &= ~0x100;
 
-		if (s_evPendingEip && s_evLogged < 400)
+		if (s_evPendingEip && s_evLogged < 1500)
 		{
 			const uint32_t now = *s_evTarget;
 			spd::log()->info("[EventWatch] frame {} fps {} | writer eip {:x} | flag {:#010x} -> {:#010x} | via {}",
@@ -207,8 +269,15 @@ static LONG CALLBACK EventWatch_Handler(EXCEPTION_POINTERS* ep)
 static void EventWatch_Update()
 {
 	static bool handlerAdded = false;
-	cPlayer* pl = PlayerPtr();
-	volatile uint32_t* target = pl ? (volatile uint32_t*)&pl->Motion_1D8.Seq_old_B0 : nullptr;
+	// Watch the binocular aim angle (CamCtrl + 0x494) while the binoculars are up
+	volatile uint32_t* target = nullptr;
+	if (CamCtrl)
+	{
+		const float zt = *(float*)((uint8_t*)CamCtrl + 0x5B4);
+		const float zf = CamCtrl->Camera_60.CamPoint_A4.Fovy_1C;
+		if (zt >= 0.0f && zt <= 1.0f && std::fabs(zf - (45.0f - 42.0f * zt)) < 0.05f)
+			target = (volatile uint32_t*)((uint8_t*)CamCtrl + 0x594);
+	}
 	if (target == s_evTarget)
 		return;
 
@@ -360,6 +429,84 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 			}
 		}
 
+		// Binocular pan: while the binoculars drive the camera, log which dwords of the camera controller changed this tick
+		if (CamCtrl)
+		{
+			const float zt = *(float*)((uint8_t*)CamCtrl + 0x5B4);
+			const float zf = CamCtrl->Camera_60.CamPoint_A4.Fovy_1C;
+			const bool bino = zt >= 0.0f && zt <= 1.0f && std::fabs(zf - (45.0f - 42.0f * zt)) < 0.05f;
+			static uint32_t snap[0x768 / 4];
+			static bool haveSnap = false;
+			static int logged = 0;
+			const uint32_t* now = (const uint32_t*)CamCtrl;
+			if (bino && haveSnap && logged < 0)
+			{
+				std::string line;
+				int n = 0;
+				for (int i = 0; i < 0x768 / 4 && n < 24; i++)
+				{
+					if (now[i] != snap[i])
+					{
+						float f; memcpy(&f, &now[i], 4);
+						line += fmt::format(" +{:#x}:{:#x}({:.5f})", i * 4, now[i], f);
+						n++;
+					}
+				}
+				if (n)
+				{
+					spd::log()->info("[BinoPan] frame {} fps {} dt {:.3f} |{}", GlobalPtr()->frameCounter_530C, gameFramerate, GlobalPtr()->deltaTime_70, line);
+					logged++;
+				}
+			}
+			if (bino)
+			{
+				memcpy(snap, now, sizeof(snap));
+				haveSnap = true;
+			}
+			else
+				haveSnap = false;
+		}
+
+		// Binocular camera object (CamCtrl->m_pProc_710): log which of its dwords change each tick while the binoculars are up
+		if (CamCtrl && CamCtrl->m_pProc_710)
+		{
+			const float zt = *(float*)((uint8_t*)CamCtrl + 0x5B4);
+			const float zf = CamCtrl->Camera_60.CamPoint_A4.Fovy_1C;
+			const bool bino = zt >= 0.0f && zt <= 1.0f && std::fabs(zf - (45.0f - 42.0f * zt)) < 0.05f;
+			static uint32_t psnap[0x400 / 4];
+			static const void* pobj = nullptr;
+			static bool pvalid = false;
+			static int plogged = 0;
+			const uint32_t* now = (const uint32_t*)CamCtrl->m_pProc_710;
+			if (bino && pvalid && pobj == (const void*)now && plogged < 0)
+			{
+				std::string line;
+				int n = 0;
+				for (int i = 0; i < 0x400 / 4 && n < 30; i++)
+				{
+					if (now[i] != psnap[i])
+					{
+						float f; memcpy(&f, &now[i], 4);
+						line += fmt::format(" +{:#x}:{:#x}({:.5f})", i * 4, now[i], f);
+						n++;
+					}
+				}
+				if (n)
+				{
+					spd::log()->info("[BinoProc] frame {} fps {} obj {:p} vtbl {:#x} |{}", GlobalPtr()->frameCounter_530C, gameFramerate, (const void*)now, now[0], line);
+					plogged++;
+				}
+			}
+			if (bino)
+			{
+				memcpy(psnap, now, sizeof(psnap));
+				pobj = now;
+				pvalid = true;
+			}
+			else
+				pvalid = false;
+		}
+
 		// Door entities (em id 0x51): log them on every tick where their pose, motion or routine numbers change
 		if (cEmMgr* emMgr = EmMgrPtr())
 		{
@@ -489,6 +636,8 @@ void re4t::init::MultithreadFix()
 void re4t::init::DisplayTweaks()
 {
 	re4t::init::DisplayModeFix();
+
+	BinocularAimSpeedFix();
 
 	// Implements new reduced-CPU-usage limiter
 	if (re4t::cfg->bReplaceFramelimiter)

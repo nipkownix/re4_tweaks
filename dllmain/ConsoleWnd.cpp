@@ -311,9 +311,7 @@ void cLog__err_1_hook(int a1, int a2, const char* message, ...)
 
 void re4t::init::ConsoleWnd()
 {
-    #ifdef VERBOSE
-    bConsoleOpen = true;
-    #endif
+    // The console no longer opens by itself at startup, it can still be toggled with the Console hotkey (F2 by default)
 
     // Redirect some unused logging functions to output to our console window instead.
     // May be useful for modders, or just interesting for people like me.

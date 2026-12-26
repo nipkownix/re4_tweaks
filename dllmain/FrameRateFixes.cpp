@@ -2207,9 +2207,12 @@ void re4t::init::FrameRateFixes()
 				if (re4t::cfg->bFixAshleyBustPhysics)
 				{
 					// Update ebx to make use of delta-time from pG+0x70
-					float ebx = float(regs.ebx);
-					ebx *= GlobalPtr()->deltaTime_70;
-					regs.ebx = uint32_t(ebx);
+					// ebx is 18 or 20, so at 120FPS (dt 0.25) 18 would truncate to 4 instead of 4.5: keep the fraction between ticks
+					static float carry = 0.0f;
+					float ebx = float(regs.ebx) * GlobalPtr()->deltaTime_70 + carry;
+					float whole = std::floor(ebx);
+					carry = ebx - whole;
+					regs.ebx = uint32_t(whole);
 				}
 
 				// Code that we overwrote
@@ -2290,6 +2293,20 @@ void re4t::init::FrameRateFixes()
 		}; injector::MakeInline<RepeatDelay2>(store2, store2 + 6);
 
 		spd::log()->info("{} -> 120FPS menu input repeat timing applied", __FUNCTION__);
+	}
+
+	// Options screen: finds the current frame rate in a two entry table (60, 30) by flipping an index until it matches.
+	// 120 is not in the table, so it would loop forever and freeze the game. Report 120 as 60 there.
+	{
+		auto pattern = hook::pattern("E8 ? ? ? ? 39 05 ? ? ? ? 74 ? 4E 83 E6 01 E8 ? ? ? ? 39 04 B5");
+		if (pattern.size() == 1)
+		{
+			InjectHook(pattern.get(0).get<uint8_t>(0), InputFrameRate_Hook, HookType::Call);
+			InjectHook(pattern.get(0).get<uint8_t>(17), InputFrameRate_Hook, HookType::Call);
+			spd::log()->info("{} -> 120FPS options screen frame rate table lookup fix applied", __FUNCTION__);
+		}
+		else
+			spd::log()->info("{} -> 120FPS options screen frame rate table lookup fix NOT applied (pattern not found)", __FUNCTION__);
 	}
 
 	HitSoundOnce_Install();
