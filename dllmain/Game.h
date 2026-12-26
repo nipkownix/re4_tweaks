@@ -75,6 +75,7 @@ int GetGameVariableFrameRate();
 void SetGameVariableFrameRate(int newRate);
 INIConfig* g_INIConfig();
 int CurrentFrameRate();
+void ApplyFrameRateOverride();
 InputDevices LastUsedDevice();
 bool isController();
 bool isKeyboardMouse();

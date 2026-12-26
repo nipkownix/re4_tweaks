@@ -112,6 +112,9 @@ public:
 	bool bFixAshleyBustPhysics = true;
 	bool bEnableFastMath = true;
 	bool bReplaceFramelimiter = true;
+	bool bFixBinocularZoomSpeed = true; // binocular zoom ran at a fixed speed per tick, so it was too fast at 60/120FPS
+	bool bFixSoundRepeat = true; // 120FPS only: stops animation events (footsteps, kicks, etc.) from queueing their sound several times in a row
+	int iFrameRateOverride = 0; // 0 = use the "variableframerate" value from the game's config.ini, otherwise 30/60/120
 	bool bMultithreadFix = true;
 	bool bPrecacheModels = false;
 
@@ -157,6 +160,7 @@ public:
 	// HOTKEYS
 	std::string sConfigMenuKeyCombo = "F1";
 	std::string sConsoleKeyCombo = "F2";
+	std::string sCycleFrameRateKeyCombo = "F8";
 	std::string sRotateItem = "C";
 	std::string sFlipItemUp = "HOME";
 	std::string sFlipItemDown = "END";

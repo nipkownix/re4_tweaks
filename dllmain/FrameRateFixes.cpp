@@ -1,3 +1,4 @@
+#include <cmath>
 #include <iostream>
 #include "dllmain.h"
 #include "Game.h"
@@ -53,6 +54,646 @@ void __cdecl OpenBoxMain_hook(int type, bool openedFlag, __int16 seId, int smdId
 	// Restore deltaTime_70
 	if (openedFlag)
 		GlobalPtr()->deltaTime_70 = deltaTimeBackup;
+}
+
+// The game's menu input code (hold-to-repeat for D-pad/stick/keys) only knows about 30 and 60 FPS.
+// It checks for exactly 60 to pick a code path, and uses 10/20 frames (30/60 FPS) as the repeat delays.
+// At 120 FPS it would fall into the 30FPS path with 20 frame delays, making menu movement 2-3x too fast.
+static int __cdecl InputFrameRate_Hook()
+{
+	int fps = GetGameVariableFrameRate();
+	return fps >= 120 ? 60 : fps; // 120FPS uses the 60FPS code path
+}
+
+// ----- Debug trace of the game's sound effect player (SndSePlay), enabled by VerboseLog -----
+// Used to find game code that fires sounds on every frame instead of once, which gets worse as the frame rate goes up.
+static uint8_t* SePlay_trampoline = nullptr;
+
+static void __cdecl SePlay_Trace(const uint32_t* stack)
+{
+	// stack[0] = return address, stack[1] = SND_SE* argument
+	const uint32_t* pse = (const uint32_t*)stack[1];
+	if (!pse)
+		return;
+
+	// Walk the stack for likely return addresses (an address in the game's code with a call right before it), to see who
+	// started the sound, since the direct caller is only the game's sound request dispatcher
+	char callers[160] = "";
+	int found = 0;
+	// Never read past the top of this thread's stack
+	const uint32_t* stackTop = (const uint32_t*)((NT_TIB*)NtCurrentTeb())->StackBase;
+	for (int i = 2; i < 96 && found < 5 && (stack + i) < stackTop; i++)
+	{
+		uint32_t v = stack[i];
+		if (v < 0x401000 || v > 0xB00000)
+			continue;
+		const uint8_t* p = (const uint8_t*)v;
+		if (p[-5] == 0xE8 || p[-6] == 0xFF || p[-2] == 0xFF)
+		{
+			char tmp[16];
+			sprintf_s(tmp, "%x ", v);
+			strcat_s(callers, tmp);
+			found++;
+		}
+	}
+
+	spd::log()->info("[SeTrace] frame {} fps {} dt {:.3f} | se: {:#x} {:#x} {:#x} | via {}",
+		GlobalPtr()->frameCounter_530C, GetGameVariableFrameRate(), GlobalPtr()->deltaTime_70, pse[0], pse[1], pse[2], callers);
+}
+
+static void __declspec(naked) SePlay_Stub()
+{
+	__asm
+	{
+		pushad
+		pushfd
+		lea eax, [esp + 0x24] // return address, then the arguments
+		push eax
+		call SePlay_Trace
+		add esp, 4
+		popfd
+		popad
+		jmp dword ptr[SePlay_trampoline]
+	}
+}
+
+// Second trace: the game's sound request function (called by gameplay code, unlike SndSePlay which a sound thread runs)
+static uint8_t* SeCall_trampoline = nullptr;
+
+static void __cdecl SeCall_Trace(const uint32_t* stack)
+{
+	spd::log()->info("[SeCall] frame {} fps {} | caller {:x} | args {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+		GlobalPtr()->frameCounter_530C, GetGameVariableFrameRate(), stack[0], stack[1], stack[2], stack[3], stack[4], stack[5], stack[6]);
+}
+
+static void __declspec(naked) SeCall_Stub()
+{
+	__asm
+	{
+		pushad
+		pushfd
+		lea eax, [esp + 0x24]
+		push eax
+		call SeCall_Trace
+		add esp, 4
+		popfd
+		popad
+		jmp dword ptr[SeCall_trampoline]
+	}
+}
+
+// Sound request queue allocator hook.
+// An animation event (footstep, door kick, etc.) queues its sound whenever the animation sits on the event's frame. At
+// 120 FPS the animation only advances 0.25 of a frame per tick, so the same event is found on several ticks in a row and
+// its sound is queued 2-3 times (very loud). The queue's slot allocator returns NULL when it can't give a slot, so every
+// caller already handles that: refuse a request that comes from the same call chain as one accepted less than one
+// animation frame (fps/30 ticks) ago.
+static uint8_t* SeAlloc_trampoline = nullptr;
+static uint8_t SeAlloc_suppress = 0;
+
+struct SeAllocHistory
+{
+	uint32_t sig = 0;
+	uint32_t frame = 0;
+};
+static SeAllocHistory s_seAllocHistory[64];
+
+static uint8_t __cdecl SeAlloc_Filter(const uint32_t* stack)
+{
+	const uint32_t* stackTop = (const uint32_t*)((NT_TIB*)NtCurrentTeb())->StackBase;
+	uint32_t calls[8] = {};
+	char callers[200] = "";
+	int found = 0;
+	for (int i = 1; i < 128 && found < 8 && (stack + i) < stackTop; i++)
+	{
+		uint32_t v = stack[i];
+		if (v < 0x401000 || v > 0xB00000)
+			continue;
+		const uint8_t* p = (const uint8_t*)v;
+		if (p[-5] == 0xE8 || p[-6] == 0xFF || p[-2] == 0xFF)
+		{
+			calls[found++] = v;
+			char tmp[16];
+			sprintf_s(tmp, "%x ", v);
+			strcat_s(callers, tmp);
+		}
+	}
+
+	const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+	const uint32_t window = CurrentFrameRate() / 30; // ticks in one animation frame
+
+	uint32_t sig = 2166136261u; // FNV-1a over the call chain
+	for (int i = 0; i < found; i++)
+		sig = (sig ^ calls[i]) * 16777619u;
+
+	bool suppress = false;
+	if (false && window > 2) // old chain based sound suppression, superseded by AnimEventRepeatFix
+	{
+		SeAllocHistory& h = s_seAllocHistory[sig & 63];
+		if (h.sig == sig && frame >= h.frame && frame - h.frame < window)
+			suppress = true;
+		else
+		{
+			h.sig = sig;
+			h.frame = frame;
+		}
+	}
+
+	static constexpr bool kLogSeAlloc = true; // noisy, only active with VerboseLog while investigating sounds
+	static int s_logged = 0;
+	if (kLogSeAlloc && re4t::cfg->bVerboseLog && s_logged < 3000)
+	{
+		s_logged++;
+		float motFrame = -1, seqFrame = -1;
+		if (cPlayer* player = PlayerPtr())
+		{
+			motFrame = player->Motion_1D8.Mot_frame_24;
+			seqFrame = player->Motion_1D8.Seq_frame_B8;
+		}
+		spd::log()->info("[SeAlloc] frame {} fps {} | {} | player mot {:.2f} seq {:.2f} | sig {:08x} | via {}",
+			frame, GetGameVariableFrameRate(), suppress ? "SUPPRESSED" : "ok", motFrame, seqFrame, sig, callers);
+	}
+
+	return suppress ? 1 : 0;
+}
+
+static void __declspec(naked) SeAlloc_Stub()
+{
+	__asm
+	{
+		pushad
+		pushfd
+		lea eax, [esp + 0x24]
+		push eax
+		call SeAlloc_Filter
+		add esp, 4
+		mov byte ptr[SeAlloc_suppress], al
+		popfd
+		popad
+		cmp byte ptr[SeAlloc_suppress], 0
+		jne refuse
+		jmp dword ptr[SeAlloc_trampoline]
+	refuse:
+		xor eax, eax
+		ret
+	}
+}
+
+static void SeAlloc_Install()
+{
+	// test byte ptr [Snd_ctrl_work.flags], 10h / jnz / mov eax, [push_idx] / imul eax, 0B00h
+	auto pattern = hook::pattern("F6 05 ? ? ? ? 10 75 26 A1 ? ? ? ? 69 C0 00 0B 00 00");
+	if (pattern.count_hint(1).empty())
+	{
+		spd::log()->info("{} -> pattern not found", __FUNCTION__);
+		return;
+	}
+
+	uint8_t* func = pattern.get(0).get<uint8_t>(0);
+	SeAlloc_trampoline = (uint8_t*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!SeAlloc_trampoline)
+		return;
+
+	memcpy(SeAlloc_trampoline, func, 7);
+	SeAlloc_trampoline[7] = 0xE9;
+	*(int32_t*)(SeAlloc_trampoline + 8) = int32_t((func + 7) - (SeAlloc_trampoline + 12));
+	injector::MakeJMP(func, SeAlloc_Stub, true);
+	spd::log()->info("{} -> sound request queue hook applied", __FUNCTION__);
+}
+
+// Animation event repeat fix.
+// The animation sequencer (0x65FC30) copies the current key's entry (+0xAC, includes the event id byte that footsteps, door
+// kicks, hay pickups, enemy swings etc. consume and clear) into +0xB0 on EVERY tick. At 30 FPS the key changes every tick, so
+// each event is seen once. At 60/120 FPS the key stays the same for 2/4 ticks, the event gets re-armed each of those ticks
+// and its sound plays 2-4 times. Only copy it again when the key entry has changed since the last copy for that sequencer.
+static void AnimEventRepeatFix()
+{
+	auto pattern = hook::pattern("8B 91 AC 00 00 00 89 91 B0 00 00 00 8B 91 A8 00 00 00");
+	if (pattern.count_hint(1).empty())
+	{
+		spd::log()->info("{} -> pattern not found", __FUNCTION__);
+		return;
+	}
+
+	struct AnimEventCopy
+	{
+		void operator()(injector::reg_pack& regs)
+		{
+			uint8_t* seq = (uint8_t*)regs.ecx;
+			const uint32_t entry = *(uint32_t*)(seq + 0xAC);
+			regs.edx = entry; // what the original code leaves in edx
+
+			// +0xAC: low word = position inside the animation in 1/64 frame units (changes every tick), high word = event bytes of
+			// the current key. Events show up on several ticks of the same key, with gaps, so tick counting can't be used:
+			// a given event is re-armed only once the animation has moved a whole frame (64 units) past where it was last
+			// armed. This depends on the animation position only, so it holds at any frame rate.
+			struct Slot { const uint8_t* seq; uint16_t events; uint16_t pos; uint32_t frame; };
+			static Slot slots[64] = {};
+			Slot& slot = slots[((uintptr_t)seq >> 4) & 63];
+
+			if (!re4t::cfg->bFixSoundRepeat)
+			{
+				*(uint32_t*)(seq + 0xB0) = entry; // fix switched off: original behavior
+				return;
+			}
+
+			const uint16_t events = uint16_t(entry >> 16);
+			const uint16_t pos = uint16_t(entry);
+			const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+
+			if (events == 0)
+			{
+				*(uint32_t*)(seq + 0xB0) = entry; // nothing to arm
+				return;
+			}
+
+			const bool sameEventStillActive = slot.seq == seq && slot.events == events && frame > slot.frame && frame - slot.frame <= 64 &&
+				pos >= slot.pos && uint16_t(pos - slot.pos) < 0x40;
+			static int s_traced = 0;
+			if (re4t::cfg->bVerboseLog && s_traced < 2500)
+			{
+				s_traced++;
+				spd::log()->info("[AnimEvent] frame {} seq {:p} pos {:#06x} events {:#06x} {}", frame, (void*)seq, pos, events, sameEventStillActive ? "SKIPPED" : "armed");
+			}
+
+			if (sameEventStillActive)
+			{
+				// Keep the position updating but don't re-arm the event. The event bits are cleared, not left as they were:
+				// some consumers (item pickups, etc.) never clear them, so stale bits would keep playing their sound every tick.
+				*(uint32_t*)(seq + 0xB0) = pos;
+				return;
+			}
+
+			slot.seq = seq;
+			slot.events = events;
+			slot.pos = pos;
+			slot.frame = frame;
+			*(uint32_t*)(seq + 0xB0) = entry;
+		}
+	}; injector::MakeInline<AnimEventCopy>(pattern.get(0).get<uint8_t>(0), pattern.get(0).get<uint8_t>(12));
+
+	spd::log()->info("{} -> animation event repeat fix applied", __FUNCTION__);
+}
+
+// Hit sounds that are queued from code that runs on every tick of an attack's active window (door kick, player kick):
+// at 120 FPS that window spans 3-4 ticks, so the sound is queued again each tick. Play it once per animation frame instead.
+// Only these specific call sites are touched, so no other sound can be affected.
+typedef int(__cdecl* SeQueueFn)(int, int, int, int, int, int);
+template <int Site>
+struct HitSoundOnce
+{
+	static inline SeQueueFn orig = nullptr;
+	static inline uint32_t lastFrame = 0;
+	static inline int lastCue = -1;
+	static inline int onlyBank = -1; // -1 = guard every sound from this site, otherwise only this bank/cue (for call sites shared with other sounds)
+	static inline int onlyCue = -1;
+
+	static int __cdecl Hook(int a1, int a2, int a3, int a4, int a5, int a6)
+	{
+		if (onlyBank >= 0 && (a1 != onlyBank || a2 != onlyCue))
+			return orig(a1, a2, a3, a4, a5, a6);
+
+		const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+		const uint32_t window = CurrentFrameRate() / 30;
+		if (re4t::cfg->bFixSoundRepeat && window > 1 && lastCue == a2 && frame > lastFrame && frame - lastFrame < window)
+			return 0;
+		lastFrame = frame;
+		lastCue = a2;
+		return orig(a1, a2, a3, a4, a5, a6);
+	}
+
+	static void Install(const char* name, const char* pat, int bank = -1, int cue = -1)
+	{
+		onlyBank = bank;
+		onlyCue = cue;
+		auto pattern = hook::pattern(pat);
+		if (pattern.count_hint(1).empty())
+		{
+			spd::log()->info("HitSoundOnce {} -> pattern not found", name);
+			return;
+		}
+		uint8_t* call = pattern.get(0).get<uint8_t>(0);
+		orig = (SeQueueFn)injector::GetBranchDestination(call).as_int();
+		injector::MakeCALL(call, Hook, true);
+		spd::log()->info("HitSoundOnce {} -> applied", name);
+	}
+};
+
+static void HitSoundOnce_Install()
+{
+	HitSoundOnce<0>::Install("door kick", "E8 ? ? ? ? 83 C4 18 80 BF FF 00 00 00 00");
+	HitSoundOnce<1>::Install("player kick A", "E8 ? ? ? ? 83 C4 18 0F B6 C3 48");
+	HitSoundOnce<2>::Install("player kick B", "E8 ? ? ? ? D9 E8 83 C4 18 D8 9E 90");
+}
+
+// Trace (VerboseLog): who queues sounds, with their bank and cue. Transparent: it saves all registers, logs, and jumps to the
+// original function with the stack untouched, so any number of arguments reaches it.
+static uint8_t* SeQueueTrace_target = nullptr;
+
+static void __cdecl SeQueueTrace_Log(const uint32_t* stack)
+{
+	// Only sounds queued again by the same caller within a few ticks of the previous request are logged
+	struct Seen { uint32_t key; uint32_t frame; };
+	static Seen seen[1024] = {};
+	static int s_logged = 0;
+	if (!re4t::cfg->bVerboseLog || s_logged >= 3000)
+		return;
+
+	const uint32_t ret = stack[0], bank = stack[1], cue = stack[2];
+	const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+	uint32_t key = (ret * 31u + bank) * 31u + cue;
+	Seen& e = seen[key & 1023];
+	const bool repeat = e.key == key && frame > e.frame && frame - e.frame < 8;
+	const uint32_t prev = e.frame;
+	e = { key, frame };
+	if (!repeat)
+		return;
+	s_logged++;
+
+	char callers[120] = "";
+	const uint32_t* stackTop = (const uint32_t*)((NT_TIB*)NtCurrentTeb())->StackBase;
+	int found = 0;
+	for (int i = 1; i < 64 && found < 5 && (stack + i) < stackTop; i++)
+	{
+		uint32_t v = stack[i];
+		if (v < 0x401000 || v > 0xB00000) continue;
+		const uint8_t* p = (const uint8_t*)v;
+		if (p[-5] == 0xE8 || p[-6] == 0xFF || p[-2] == 0xFF) { char t[12]; sprintf_s(t, "%x ", v); strcat_s(callers, t); found++; }
+	}
+	spd::log()->info("[SeQueue] frame {} (prev {}) bank {} cue {:#x} | caller {:x} | via {}", frame, prev, bank, cue, ret, callers);
+}
+
+static void __declspec(naked) SeQueueTrace_Stub()
+{
+	__asm
+	{
+		pushad
+		pushfd
+		lea eax, [esp + 0x24]
+		push eax
+		call SeQueueTrace_Log
+		add esp, 4
+		popfd
+		popad
+		jmp dword ptr[SeQueueTrace_target]
+	}
+}
+
+static void SeQueueTrace_Install()
+{
+	// HitSoundOnce already looked up the queue function's thunk (installed before this) and keeps the original address
+	uint8_t* thunk = (uint8_t*)HitSoundOnce<0>::orig;
+	if (!thunk || thunk[0] != 0xE9)
+	{
+		spd::log()->info("{} -> thunk not available", __FUNCTION__);
+		return;
+	}
+	SeQueueTrace_target = (uint8_t*)injector::GetBranchDestination(thunk).as_int();
+	injector::MakeJMP(thunk, SeQueueTrace_Stub, true);
+	spd::log()->info("{} -> sound queue trace applied", __FUNCTION__);
+}
+
+// Debug: animation event test (thunk 0x40848b -> 0x5b9870, 37 callers). Logs every call that returns true.
+typedef int(__cdecl* EventTest_t)(uint32_t a1, uint32_t a2);
+static EventTest_t EventTest_orig = nullptr;
+
+static int __cdecl EventTest_Hook(uint32_t a1, uint32_t a2)
+{
+	int r = EventTest_orig(a1, a2);
+
+	static int s_logged = 0;
+	if (r && re4t::cfg->bVerboseLog && s_logged < 3000)
+	{
+		s_logged++;
+		float f1; memcpy(&f1, &a1, 4);
+		float seq = -1, mot = -1;
+		if (cPlayer* player = PlayerPtr())
+		{
+			mot = player->Motion_1D8.Mot_frame_24;
+			seq = player->Motion_1D8.Seq_frame_B8;
+		}
+		char extra[160] = "";
+		if (a1 > 0x10000 && !IsBadReadPtr((void*)(a1 + 0x90), 0x10))
+		{
+			const uint32_t* q = (const uint32_t*)(a1 + 0x90);
+			float f[4]; memcpy(f, q, 16);
+			sprintf_s(extra, "obj+0x90: %.3f %.3f %.3f %.3f", f[0], f[1], f[2], f[3]);
+		}
+		spd::log()->info("[EventTest] frame {} | caller {:x} | a1 {:#x} ({:.3f}) a2 {:#x} -> {} | player mot {:.2f} seq {:.2f} | {}",
+			GlobalPtr()->frameCounter_530C, (uint32_t)_ReturnAddress(), a1, f1, a2, r, mot, seq, extra);
+	}
+	return r;
+}
+
+static void EventTest_Install()
+{
+	auto pattern = hook::pattern("55 8B EC 51 56 8B 75 08 8D 45 08 50 8D 8E 94 00 00 00 51");
+	if (pattern.count_hint(1).empty())
+	{
+		spd::log()->info("{} -> pattern not found", __FUNCTION__);
+		return;
+	}
+
+	uint8_t* func = pattern.get(0).get<uint8_t>(0);
+	uint8_t* tramp = (uint8_t*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!tramp)
+		return;
+
+	memcpy(tramp, func, 5); // push ebp / mov ebp,esp / push ecx / push esi
+	tramp[5] = 0xE9;
+	*(int32_t*)(tramp + 6) = int32_t((func + 5) - (tramp + 10));
+	EventTest_orig = (EventTest_t)tramp;
+	injector::MakeJMP(func, EventTest_Hook, true);
+	spd::log()->info("{} -> animation event test logging applied at {:p}", __FUNCTION__, (void*)func);
+}
+
+// Door entity (cEmDoor, em id 0x51): kicking or opening a door.
+// The door's routines turn it by a fixed step per tick (pi/7 or pi/6 towards the target) and then settle it with a
+// per-tick ease (0.3 of the remaining angle) over fixed tick counts (20 ticks, plus short waits of 7, 2 and 1 ticks).
+// None of that was scaled for the frame rate, so at 60 FPS the swing and settle took half as long as at 30 FPS, and at 120
+// FPS a quarter as long (the door seemed to jump from barely open to fully open).
+struct DoorSwingStep_pi7
+{
+	void operator()(injector::reg_pack&)
+	{
+		float step = 0.4487989545f; // pi / 7
+		if (re4t::cfg->bFixMovingGeometrySpeed)
+			step *= GlobalPtr()->deltaTime_70;
+		_asm {fld step}
+	}
+};
+
+struct DoorSwingStep_pi6
+{
+	void operator()(injector::reg_pack&)
+	{
+		float step = 0.5235987902f; // pi / 6
+		if (re4t::cfg->bFixMovingGeometrySpeed)
+			step *= GlobalPtr()->deltaTime_70;
+		_asm {fld step}
+	}
+};
+
+struct DoorEase
+{
+	void operator()(injector::reg_pack&)
+	{
+		double factor = 0.3;
+		if (re4t::cfg->bFixMovingGeometrySpeed)
+			factor = 1.0 - std::pow(1.0 - factor, (double)GlobalPtr()->deltaTime_70);
+		_asm {fmul factor}
+	}
+};
+
+template<uint32_t Offset, int Ticks>
+struct DoorTimerInit
+{
+	void operator()(injector::reg_pack& regs)
+	{
+		int ticks = Ticks;
+		if (re4t::cfg->bFixMovingGeometrySpeed)
+		{
+			float dt = GlobalPtr()->deltaTime_70;
+			if (dt > 0.0f)
+				ticks = int(float(Ticks) / dt + 0.5f);
+		}
+		*(int*)(regs.esi + Offset) = ticks;
+	}
+};
+
+template<typename Hook>
+static int DoorHookAll(const char* pat, size_t len, uintptr_t lo, uintptr_t hi)
+{
+	int n = 0;
+	auto pattern = hook::pattern(pat);
+	for (size_t i = 0; i < pattern.size(); i++)
+	{
+		uintptr_t addr = (uintptr_t)pattern.get(i).get<uint8_t>(0);
+		if (addr < lo || addr > hi)
+			continue;
+		injector::MakeInline<Hook>(addr, addr + len);
+		n++;
+	}
+	return n;
+}
+
+static void DoorSpeedFix()
+{
+	// Anchor: the swing's pi/7 step load. The door routines span about 0x5C4F80 - 0x5CC400, with this at 0x5CAC38
+	auto anchorPat = hook::pattern("D9 05 ? ? ? ? D9 1C 24 83 EC 08 D9 45 EC D9 5C 24 04 D9 86 A4 00 00 00");
+	if (anchorPat.size() != 1)
+	{
+		spd::log()->error("{} -> anchor pattern found {} times, not patching", __FUNCTION__, anchorPat.size());
+		return;
+	}
+	const uintptr_t anchor = (uintptr_t)anchorPat.get_first<uint8_t>(0);
+	const uintptr_t lo = anchor - 0x5CB8 - 0x10;
+	const uintptr_t hi = anchor + 0x17C8 + 0x10;
+
+	int nStep = 0, nEase = 0, nTimer = 0;
+
+	injector::MakeInline<DoorSwingStep_pi7>(anchor, anchor + 6);
+	nStep++;
+
+	auto pi6 = hook::pattern("D9 5D EC D9 05 B0 DA B0 00 EB");
+	if (pi6.size() == 1)
+	{
+		injector::MakeInline<DoorSwingStep_pi6>(pi6.get_first<uint8_t>(3), pi6.get_first<uint8_t>(9));
+		nStep++;
+	}
+
+	nEase += DoorHookAll<DoorEase>("DC 0D 08 E8 B0 00", 6, lo, hi);
+
+	nTimer += DoorHookAll<DoorTimerInit<0x40C, 20>>("C7 86 0C 04 00 00 14 00 00 00", 10, lo, hi);
+	nTimer += DoorHookAll<DoorTimerInit<0x40C, 7>>("C7 86 0C 04 00 00 07 00 00 00", 10, lo, hi);
+	nTimer += DoorHookAll<DoorTimerInit<0x40C, 2>>("C7 86 0C 04 00 00 02 00 00 00", 10, lo, hi);
+	nTimer += DoorHookAll<DoorTimerInit<0x410, 1>>("C7 86 10 04 00 00 01 00 00 00", 10, lo, hi);
+
+	spd::log()->info("{} -> door speed fix applied ({} swing steps, {} eases, {} timers)", __FUNCTION__, nStep, nEase, nTimer);
+}
+
+// Sound request queue consumer hook (replaces the allocator hook above, which could not tell sounds apart).
+// Each tick the game plays and clears every request queued that tick. At 120 FPS an animation event finds its frame on
+// several ticks in a row, so the same sound (same bank and cue) is queued again on the next 1-3 ticks. Drop a request
+// only if the same sound from the same emitter (see below) was played less than one animation frame (fps/30 ticks) ago on an EARLIER tick.
+// Different sounds, and the same sound queued several times on the same tick, always play.
+static void(__cdecl* SeConsume_orig)(uint8_t* entry) = nullptr;
+
+// Recently played requests, as a hash of the whole 0x2C byte queue entry, and which tick they played on
+struct SeConsumeRecord
+{
+	uint32_t hash = 0;
+	uint32_t bankCue = 0;
+	uint32_t frame = 0;
+};
+static SeConsumeRecord s_seConsumeRing[256];
+static uint32_t s_seConsumeRingPos = 0;
+
+// Trace only (VerboseLog): logs every sound request as it is played, with the sound ids, to see what repeats per tick.
+static void __cdecl SeConsume_Hook(uint8_t* entry)
+{
+	static int s_logged = 0;
+	if (re4t::cfg->bVerboseLog && entry && s_logged < 6000)
+	{
+		s_logged++;
+		spd::log()->info("[SePlayed] frame {} bank {} cue {:#x} emitter {:#010x} param {:#x}", (uint32_t)GlobalPtr()->frameCounter_530C,
+			*(uint16_t*)(entry + 8), *(uint16_t*)(entry + 0xA), *(uint32_t*)(entry + 16), *(uint32_t*)(entry + 12));
+	}
+	SeConsume_orig(entry);
+}
+
+static void SeConsume_Install()
+{
+	// push esi / call SePlay / add esp,4 / xor ecx,ecx / mov [esi],cx / inc edi / cmp edi,40h / jl
+	auto pattern = hook::pattern("56 E8 ? ? ? ? 83 C4 04 33 C9 66 89 0E 47 83 FF 40 7C");
+	if (pattern.size() != 1)
+	{
+		spd::log()->error("{} -> pattern found {} times, not patching", __FUNCTION__, pattern.size());
+		return;
+	}
+
+	uint8_t* call = pattern.get_first<uint8_t>(1);
+	ReadCall(call, SeConsume_orig);
+	InjectHook(call, SeConsume_Hook);
+	spd::log()->info("{} -> sound request consume hook applied", __FUNCTION__);
+}
+
+static void SePlay_InstallTrace()
+{
+	auto pattern = hook::pattern("55 8B EC 83 EC 30 A1 ? ? ? ? 33 C5 89 45 FC 56 8B 75 08 8B 46 04");
+	if (pattern.count_hint(1).empty())
+		return;
+
+	uint8_t* func = pattern.get(0).get<uint8_t>(0);
+
+	// Trampoline: the 6 bytes we overwrite (push ebp / mov ebp,esp / sub esp,30h), then a jump back after them
+	SePlay_trampoline = (uint8_t*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+	if (!SePlay_trampoline)
+		return;
+	memcpy(SePlay_trampoline, func, 6);
+	SePlay_trampoline[6] = 0xE9;
+	*(int32_t*)(SePlay_trampoline + 7) = int32_t((func + 6) - (SePlay_trampoline + 11));
+
+	injector::MakeJMP(func, SePlay_Stub, true);
+
+	spd::log()->info("{} -> sound effect trace installed", __FUNCTION__);
+
+	// SeCall: push ebp / mov ebp,esp / push esi / push 58h
+	auto pattern2 = hook::pattern("55 8B EC 56 6A 58 68 ? ? ? ? E8 ? ? ? ? 66 8B 45 08 8B 4D 0C");
+	if (!pattern2.count_hint(1).empty())
+	{
+		uint8_t* func2 = pattern2.get(0).get<uint8_t>(0);
+		SeCall_trampoline = (uint8_t*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+		if (SeCall_trampoline)
+		{
+			memcpy(SeCall_trampoline, func2, 6);
+			SeCall_trampoline[6] = 0xE9;
+			*(int32_t*)(SeCall_trampoline + 7) = int32_t((func2 + 6) - (SeCall_trampoline + 11));
+			injector::MakeJMP(func2, SeCall_Stub, true);
+			spd::log()->info("{} -> sound request trace installed", __FUNCTION__);
+		}
+	}
+
 }
 
 void re4t::init::FrameRateFixes()
@@ -1611,6 +2252,57 @@ void re4t::init::FrameRateFixes()
 				regs.eax = 0x3125; // passes "test ah, 41h"
 		}
 	}; injector::MakeInline<ModelRenderDistHack>(pattern.count(2).get(1).get<uint8_t>(0), pattern.count(2).get(1).get<uint8_t>(6));
+
+	// Menu/input hold-to-repeat timing for 120FPS
+	{
+		// Picks the code path used for repeating directional input: treat 120FPS like 60FPS
+		auto pattern = hook::pattern("E8 ? ? ? ? 83 F8 3C 0F 85 ? ? ? ? 8B 95");
+		InjectHook(pattern.count(1).get(0).get<uint8_t>(0), InputFrameRate_Hook, HookType::Call);
+
+		// Initial repeat delay (in frames): 10 at 30FPS, 20 at 60FPS -> double it at 120FPS
+		pattern = hook::pattern("80 E2 F6 80 C2 14 88 90 ? ? ? ?");
+		uint8_t* store1 = pattern.count(1).get(0).get<uint8_t>(6);
+		static uint32_t repeatTable1 = *(uint32_t*)(store1 + 2);
+		struct RepeatDelay1
+		{
+			void operator()(injector::reg_pack& regs)
+			{
+				uint8_t val = regs.edx & 0xFF;
+				if (GetGameVariableFrameRate() >= 120)
+					val *= 2;
+				*(uint8_t*)(repeatTable1 + regs.eax) = val;
+			}
+		}; injector::MakeInline<RepeatDelay1>(store1, store1 + 6);
+
+		// Secondary repeat delay: 15 at 30FPS, 30 at 60FPS -> double it at 120FPS
+		pattern = hook::pattern("24 F1 04 1E 88 81 ? ? ? ?");
+		uint8_t* store2 = pattern.count(1).get(0).get<uint8_t>(4);
+		static uint32_t repeatTable2 = *(uint32_t*)(store2 + 2);
+		struct RepeatDelay2
+		{
+			void operator()(injector::reg_pack& regs)
+			{
+				uint8_t val = regs.eax & 0xFF;
+				if (GetGameVariableFrameRate() >= 120)
+					val *= 2;
+				*(uint8_t*)(repeatTable2 + regs.ecx) = val;
+			}
+		}; injector::MakeInline<RepeatDelay2>(store2, store2 + 6);
+
+		spd::log()->info("{} -> 120FPS menu input repeat timing applied", __FUNCTION__);
+	}
+
+	HitSoundOnce_Install();
+	AnimEventRepeatFix(); // replaces the old SeConsume_Install() sound filter
+	DoorSpeedFix();
+
+	if (re4t::cfg->bVerboseLog)
+	{
+		SePlay_InstallTrace();
+		SeConsume_Install();
+		SeQueueTrace_Install();
+		// SeAlloc_Install(); // logs the call chain of every sound request (suppression stays off unless FixSoundRepeat)
+	}
 
 	//  Calling it here since it is related to frame rate..
 	re4t::init::MotionFixes();

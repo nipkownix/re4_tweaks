@@ -80,6 +80,7 @@ void re4t_cfg::ParseHotkeys()
 
 	ParseConfigMenuKeyCombo(re4t::cfg->sConfigMenuKeyCombo);
 	ParseConsoleKeyCombo(re4t::cfg->sConsoleKeyCombo);
+	ParseCycleFrameRateKeyCombo(re4t::cfg->sCycleFrameRateKeyCombo);
 	ParseToolMenuKeyCombo(re4t::cfg->sDebugMenuKeyCombo);
 	ParseMouseTurnModifierCombo(re4t::cfg->sMouseTurnModifierKeyCombo);
 	ParseJetSkiTrickCombo(re4t::cfg->sJetSkiTrickCombo);
@@ -245,6 +246,11 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		re4t::cfg->bFixAshleyBustPhysics = ini.getBool("FRAME RATE", "FixAshleyBustPhysics", re4t::cfg->bFixAshleyBustPhysics);
 		re4t::cfg->bEnableFastMath = ini.getBool("FRAME RATE", "EnableFastMath", re4t::cfg->bEnableFastMath);
 		re4t::cfg->bReplaceFramelimiter = ini.getBool("FRAME RATE", "ReplaceFramelimiter", re4t::cfg->bReplaceFramelimiter);
+		re4t::cfg->bFixBinocularZoomSpeed = ini.getBool("FRAME RATE", "FixBinocularZoomSpeed", re4t::cfg->bFixBinocularZoomSpeed);
+		re4t::cfg->bFixSoundRepeat = ini.getBool("FRAME RATE", "FixSoundRepeat", re4t::cfg->bFixSoundRepeat);
+		re4t::cfg->iFrameRateOverride = ini.getInt("FRAME RATE", "FrameRateOverride", re4t::cfg->iFrameRateOverride);
+		if (re4t::cfg->iFrameRateOverride != 30 && re4t::cfg->iFrameRateOverride != 60 && re4t::cfg->iFrameRateOverride != 120)
+			re4t::cfg->iFrameRateOverride = 0;
 		re4t::cfg->bMultithreadFix = ini.getBool("FRAME RATE", "MultithreadFix", re4t::cfg->bMultithreadFix);
 		re4t::cfg->bPrecacheModels = ini.getBool("FRAME RATE", "PrecacheModels", re4t::cfg->bPrecacheModels);
 
@@ -291,6 +297,7 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		// HOTKEYS
 		re4t::cfg->sConfigMenuKeyCombo = StrToUpper(ini.getString("HOTKEYS", "ConfigMenu", re4t::cfg->sConfigMenuKeyCombo));
 		re4t::cfg->sConsoleKeyCombo = StrToUpper(ini.getString("HOTKEYS", "Console", re4t::cfg->sConsoleKeyCombo));
+		re4t::cfg->sCycleFrameRateKeyCombo = StrToUpper(ini.getString("HOTKEYS", "CycleFrameRate", re4t::cfg->sCycleFrameRateKeyCombo));
 		re4t::cfg->sRotateItem = StrToUpper(ini.getString("HOTKEYS", "RotateItem", re4t::cfg->sRotateItem));
 		re4t::cfg->sFlipItemUp = StrToUpper(ini.getString("HOTKEYS", "FlipItemUp", re4t::cfg->sFlipItemUp));
 		re4t::cfg->sFlipItemDown = StrToUpper(ini.getString("HOTKEYS", "FlipItemDown", re4t::cfg->sFlipItemDown));
@@ -692,6 +699,9 @@ void re4t_cfg::WriteSettings(bool trainerOnly)
 		ini.setBool("FRAME RATE", "FixAshleyBustPhysics", re4t::cfg->bFixAshleyBustPhysics);
 		ini.setBool("FRAME RATE", "EnableFastMath", re4t::cfg->bEnableFastMath);
 		ini.setBool("FRAME RATE", "ReplaceFramelimiter", re4t::cfg->bReplaceFramelimiter);
+		ini.setBool("FRAME RATE", "FixBinocularZoomSpeed", re4t::cfg->bFixBinocularZoomSpeed);
+		ini.setBool("FRAME RATE", "FixSoundRepeat", re4t::cfg->bFixSoundRepeat);
+		ini.setInt("FRAME RATE", "FrameRateOverride", re4t::cfg->iFrameRateOverride);
 		ini.setBool("FRAME RATE", "MultithreadFix", re4t::cfg->bMultithreadFix);
 		ini.setBool("FRAME RATE", "PrecacheModels", re4t::cfg->bPrecacheModels);
 
@@ -737,6 +747,7 @@ void re4t_cfg::WriteSettings(bool trainerOnly)
 		// HOTKEYS
 		ini.setString("HOTKEYS", "ConfigMenu", re4t::cfg->sConfigMenuKeyCombo);
 		ini.setString("HOTKEYS", "Console", re4t::cfg->sConsoleKeyCombo);
+		ini.setString("HOTKEYS", "CycleFrameRate", re4t::cfg->sCycleFrameRateKeyCombo);
 		ini.setString("HOTKEYS", "RotateItem", re4t::cfg->sRotateItem);
 		ini.setString("HOTKEYS", "FlipItemUp", re4t::cfg->sFlipItemUp);
 		ini.setString("HOTKEYS", "FlipItemDown", re4t::cfg->sFlipItemDown);
@@ -1045,6 +1056,9 @@ void re4t_cfg::LogSettings()
 	spd::log()->info("| {:<30} | {:>15} |", "FixQTE", re4t::cfg->bFixQTE ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "FixAshleyBustPhysics", re4t::cfg->bFixAshleyBustPhysics ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "EnableFastMath", re4t::cfg->bEnableFastMath ? "true" : "false");
+	spd::log()->info("| {:<30} | {:>15} |", "FixBinocularZoomSpeed", re4t::cfg->bFixBinocularZoomSpeed ? "true" : "false");
+	spd::log()->info("| {:<30} | {:>15} |", "FixSoundRepeat", re4t::cfg->bFixSoundRepeat ? "true" : "false");
+	spd::log()->info("| {:<30} | {:>15} |", "FrameRateOverride", re4t::cfg->iFrameRateOverride);
 	spd::log()->info("| {:<30} | {:>15} |", "ReplaceFramelimiter", re4t::cfg->bReplaceFramelimiter ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "MultithreadFix", re4t::cfg->bMultithreadFix ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "PrecacheModels", re4t::cfg->bPrecacheModels ? "true" : "false");
@@ -1100,6 +1114,7 @@ void re4t_cfg::LogSettings()
 	spd::log()->info("+ HOTKEYS------------------------+-----------------+");
 	spd::log()->info("| {:<30} | {:>15} |", "ConfigMenu", re4t::cfg->sConfigMenuKeyCombo.data());
 	spd::log()->info("| {:<30} | {:>15} |", "Console", re4t::cfg->sConsoleKeyCombo.data());
+	spd::log()->info("| {:<30} | {:>15} |", "CycleFrameRate", re4t::cfg->sCycleFrameRateKeyCombo.data());
 	spd::log()->info("| {:<30} | {:>15} |", "RotateItem", re4t::cfg->sRotateItem.data());
 	spd::log()->info("| {:<30} | {:>15} |", "FlipItemUp", re4t::cfg->sFlipItemUp.data());
 	spd::log()->info("| {:<30} | {:>15} |", "FlipItemDown", re4t::cfg->sFlipItemDown.data());
