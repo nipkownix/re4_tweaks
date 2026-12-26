@@ -1,4 +1,6 @@
 #include <iostream>
+#include <vector>
+#include <cmath>
 #include <mutex>
 #include "dllmain.h"
 #include "ConsoleWnd.h"
@@ -60,6 +62,180 @@ void __declspec(naked) Esp04TransHook()
 
 double FramelimiterFrequency = 0;
 double FramelimiterPrevTicks = 0;
+// Binocular zoom speed.
+// The binoculars keep a zoom progress value (0..1, in the camera controller at +0x5B4) and the field of view is
+// 45 - 42 * progress. Each tick the progress grows by a step that ramps up over ~10 ticks and then holds (0.063 at full
+// stick), and none of that is scaled for the frame rate, so at 60 FPS the zoom ran twice as fast as at 30 FPS and at 120 FPS
+// four times as fast. After each tick we rescale that tick's change by the frame time, and resample the ramp by real time,
+// so a zoom looks and feels the same as it does at 30 FPS.
+static void BinocularZoomFix()
+{
+	if (!CamCtrl || !re4t::cfg->bFixBinocularZoomSpeed)
+		return;
+
+	const float dt = GlobalPtr()->deltaTime_70;
+	static float prevT = -1.0f;
+	static int sign = 0;
+	static std::vector<float> ramp; // per-tick steps the game took since the stick was pushed, i.e. the 30 FPS ramp
+
+	float* pT = (float*)((uint8_t*)CamCtrl + 0x5B4);
+	const float t = *pT;
+	const float fovy = CamCtrl->Camera_60.CamPoint_A4.Fovy_1C;
+
+	// Only while the binoculars are driving the camera
+	const bool zoomActive = t >= 0.0f && t <= 1.0f && std::fabs(fovy - (45.0f - 42.0f * t)) < 0.05f;
+	if (!zoomActive || dt >= 0.999f || prevT < 0.0f)
+	{
+		prevT = zoomActive ? t : -1.0f;
+		ramp.clear();
+		sign = 0;
+		return;
+	}
+
+	const float delta = t - prevT;
+	if (delta == 0.0f)
+	{
+		ramp.clear(); // stick released
+		sign = 0;
+		return;
+	}
+	if (std::fabs(delta) > 0.2f)
+	{
+		prevT = t; // a jump (e.g. the binoculars were just raised), not a stick zoom
+		ramp.clear();
+		sign = 0;
+		return;
+	}
+
+	const int s = delta > 0.0f ? 1 : -1;
+	if (s != sign)
+	{
+		ramp.clear();
+		sign = s;
+	}
+	ramp.push_back(std::fabs(delta));
+
+	// The tick index as it would be at 30 FPS, and the step the game took there
+	const size_t k = ramp.size() - 1;
+	const float idx = float(k) * dt;
+	const size_t i0 = (size_t)idx;
+	const size_t i1 = (i0 + 1 < k) ? i0 + 1 : k;
+	const float frac = idx - float(i0);
+	const float step = ramp[i0] * (1.0f - frac) + ramp[i1] * frac;
+
+	float newT = prevT + float(s) * step * dt;
+	newT = newT < 0.0f ? 0.0f : (newT > 1.0f ? 1.0f : newT);
+	*pT = newT;
+	prevT = newT;
+}
+
+// Debug: find the code that raises the animation event flag (the player's Motion_1D8.Seq_old_B0, which the footstep and
+// other event code reads and clears) by write-protecting the memory page it sits on and catching the faults.
+static uint8_t* s_evPage = nullptr;
+static volatile uint32_t* s_evTarget = nullptr;
+static bool s_evStepping = false;
+static uint32_t s_evPendingEip = 0, s_evPendingOld = 0;
+static char s_evPendingCallers[200] = "";
+static int s_evLogged = 0;
+
+static LONG CALLBACK EventWatch_Handler(EXCEPTION_POINTERS* ep)
+{
+	const DWORD code = ep->ExceptionRecord->ExceptionCode;
+
+	if (code == EXCEPTION_ACCESS_VIOLATION && s_evPage && ep->ExceptionRecord->NumberParameters >= 2 && ep->ExceptionRecord->ExceptionInformation[0] == 1)
+	{
+		const uintptr_t addr = ep->ExceptionRecord->ExceptionInformation[1];
+		if (addr >= (uintptr_t)s_evPage && addr < (uintptr_t)s_evPage + 0x1000)
+		{
+			s_evPendingEip = 0;
+			if (addr >= (uintptr_t)s_evTarget && addr < (uintptr_t)s_evTarget + 4)
+			{
+				s_evPendingEip = ep->ContextRecord->Eip;
+				s_evPendingOld = *s_evTarget;
+
+				s_evPendingCallers[0] = 0;
+				const uint32_t* stack = (const uint32_t*)ep->ContextRecord->Esp;
+				const uint32_t* stackTop = (const uint32_t*)((NT_TIB*)NtCurrentTeb())->StackBase;
+				int found = 0;
+				for (int i = 0; i < 200 && found < 6 && (stack + i) < stackTop; i++)
+				{
+					uint32_t v = stack[i];
+					if (v < 0x401000 || v > 0xB00000)
+						continue;
+					const uint8_t* p = (const uint8_t*)v;
+					if (p[-5] == 0xE8 || p[-6] == 0xFF || p[-2] == 0xFF)
+					{
+						char tmp[16];
+						sprintf_s(tmp, "%x ", v);
+						strcat_s(s_evPendingCallers, tmp);
+						found++;
+					}
+				}
+			}
+
+			DWORD old;
+			VirtualProtect(s_evPage, 0x1000, PAGE_READWRITE, &old);
+			ep->ContextRecord->EFlags |= 0x100; // trap flag: stop after this one instruction to protect the page again
+			s_evStepping = true;
+			return EXCEPTION_CONTINUE_EXECUTION;
+		}
+	}
+
+	if (code == EXCEPTION_SINGLE_STEP && s_evStepping)
+	{
+		s_evStepping = false;
+		ep->ContextRecord->EFlags &= ~0x100;
+
+		if (s_evPendingEip && s_evLogged < 400)
+		{
+			const uint32_t now = *s_evTarget;
+			spd::log()->info("[EventWatch] frame {} fps {} | writer eip {:x} | flag {:#010x} -> {:#010x} | via {}",
+				GlobalPtr()->frameCounter_530C, GetGameVariableFrameRate(), s_evPendingEip, s_evPendingOld, now, s_evPendingCallers);
+			s_evLogged++;
+		}
+		s_evPendingEip = 0;
+
+		DWORD old;
+		if (s_evPage)
+			VirtualProtect(s_evPage, 0x1000, PAGE_READONLY, &old);
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void EventWatch_Update()
+{
+	static bool handlerAdded = false;
+	cPlayer* pl = PlayerPtr();
+	volatile uint32_t* target = pl ? (volatile uint32_t*)&pl->Motion_1D8.Seq_old_B0 : nullptr;
+	if (target == s_evTarget)
+		return;
+
+	DWORD old;
+	if (s_evPage)
+		VirtualProtect(s_evPage, 0x1000, PAGE_READWRITE, &old);
+	s_evPage = nullptr;
+	s_evTarget = target;
+	if (!target)
+		return;
+
+	if (!handlerAdded)
+	{
+		AddVectoredExceptionHandler(1, EventWatch_Handler);
+		handlerAdded = true;
+	}
+
+	s_evPage = (uint8_t*)((uintptr_t)target & ~(uintptr_t)0xFFF);
+	if (VirtualProtect(s_evPage, 0x1000, PAGE_READONLY, &old))
+		spd::log()->info("{} -> watching writes to {:p} (page {:p})", __FUNCTION__, (void*)target, (void*)s_evPage);
+	else
+	{
+		spd::log()->info("{} -> VirtualProtect failed ({})", __FUNCTION__, GetLastError());
+		s_evPage = nullptr;
+	}
+}
+
 void Framelimiter_Hook(uint8_t isAliveEvt_result)
 {
 	// Change thread to core 0 before running QueryPerformance* funcs, game does this, so guess we should too
@@ -85,9 +261,12 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 
 	int gameFramerate = GetGameVariableFrameRate();
 
+	// 120FPS runs on a fixed timestep like 30/60, so the IsAliveEvt special-casing below must not apply to it
+	const bool bFixedStepFramerate = gameFramerate >= 120;
+
 	// The games IsAliveEvt check seems to (indirectly) result in framelimiter loop limiting to 60FPS
 	// maybe a remnant of some time when more framerate options were available?
-	if (isAliveEvt_result && gameFramerate != 30)
+	if (isAliveEvt_result && gameFramerate != 30 && !bFixedStepFramerate)
 		gameFramerate = 60;
 
 	double TargetFrametime = 1000.0 / (double)gameFramerate;
@@ -133,7 +312,7 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 	// Not really sure what the second part of IsAliveEvt check is doing
 	// Seems to skip setting timeElapsed to the fixed FramelimiterTargetFrametime at least
 	// Guess that means the true timeElapsed gets passed to the game? (after being limited to 60 like above)
-	if (isAliveEvt_result && gameFramerate != 30)
+	if (isAliveEvt_result && gameFramerate != 30 && !bFixedStepFramerate)
 	{
 		if (timeElapsed > 33.333333333333333)
 			timeElapsed = 33.333333333333333;
@@ -149,6 +328,63 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 	}
 
 	GlobalPtr()->deltaTime_70 = float((timeElapsed / 1000) * 30.0);
+
+	BinocularZoomFix();
+
+	// Debug aid for finding frame rate dependent game states (menus, pause, etc), enabled by VerboseLog
+	if (re4t::cfg->bVerboseLog)
+	{
+		static uint32_t prevStop = 0xFFFFFFFF, prevSys = 0xFFFFFFFF, prevDisp = 0xFFFFFFFF;
+		uint32_t stop = GlobalPtr()->flags_STOP_0_170[0];
+		uint32_t sys = GlobalPtr()->Flags_SYSTEM_0_54[0];
+		uint32_t disp = GlobalPtr()->Flags_DISP_0_58[0];
+		if (stop != prevStop || sys != prevSys || disp != prevDisp)
+		{
+			spd::log()->info("[StateTrace] frame {} fps {} dt {:.3f} | STOP {:#010x} SYSTEM {:#010x} DISP {:#010x}",
+				GlobalPtr()->frameCounter_530C, gameFramerate, GlobalPtr()->deltaTime_70, stop, sys, disp);
+			prevStop = stop; prevSys = sys; prevDisp = disp;
+		}
+
+		// Scope / binocular zoom: log the camera's field of view, zoom values and stick input whenever any of them changes
+		if (CamCtrl)
+		{
+			static float prev[6] = { -1, -1, -1, -1, -1, -1 };
+			float cur[6] = { CamCtrl->Camera_60.CamPoint_A4.Fovy_1C, CamCtrl->m_scope_zoom_20, CamCtrl->m_QuasiFPS_278.m_zoom_ratio_1AC,
+				CamCtrl->m_QuasiFPS_278.CamPoint_A4.Fovy_1C, CamCtrl->m_scope_ang_x_24, CamCtrl->Camera_60.Distance_F4 };
+			if (memcmp(cur, prev, sizeof(cur)) != 0)
+			{
+				spd::log()->info("[ZoomTrace] frame {} fps {} dt {:.3f} | weapon {} | fovy {:.5f} scopeZoom {:.5f} qfpsZoom {:.5f} qfpsFovy {:.5f} angx {:.5f} dist {:.3f} | state {:#010x}",
+					GlobalPtr()->frameCounter_530C, gameFramerate, GlobalPtr()->deltaTime_70, GlobalPtr()->weapon_no_4FC0,
+					cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], CamCtrl->m_state_flag_30);
+				memcpy(prev, cur, sizeof(cur));
+			}
+		}
+
+		// Door entities (em id 0x51): log them on every tick where their pose, motion or routine numbers change
+		if (cEmMgr* emMgr = EmMgrPtr())
+		{
+			struct DoorState { const void* em; float mot, seq, ay, px, pz; uint32_t rno; };
+			static DoorState prev[8] = {};
+			int slot = 0;
+			for (auto& em : *emMgr)
+			{
+				if (!em.IsValid() || em.id_100 != 0x51)
+					continue;
+				if (slot >= 8)
+					break;
+				const auto& mi = em.Motion_1D8;
+				uint32_t rno = em.r_no_0_FC | (em.r_no_1_FD << 8) | (em.r_no_2_FE << 16) | (em.r_no_3_FF << 24);
+				DoorState cur = { &em, mi.Mot_frame_24, mi.Seq_frame_B8, em.ang_A0.y, em.pos_94.x, em.pos_94.z, rno };
+				DoorState& p = prev[slot++];
+				if (p.em != cur.em || p.mot != cur.mot || p.seq != cur.seq || p.ay != cur.ay || p.px != cur.px || p.pz != cur.pz || p.rno != cur.rno)
+				{
+					spd::log()->info("[DoorTrace] frame {} fps {} dt {:.3f} | em {} rno {:08x} | mot {:.3f} seq {:.3f} spd {:.2f} | ang.y {:.4f} pos {:.2f} {:.2f}",
+						GlobalPtr()->frameCounter_530C, gameFramerate, GlobalPtr()->deltaTime_70, (const void*)&em, rno, mi.Mot_frame_24, mi.Seq_frame_B8, mi.Seq_speed_C0, em.ang_A0.y, em.pos_94.x, em.pos_94.z);
+					p = cur;
+				}
+			}
+		}
+	}
 
 	SetThreadAffinityMask(curThread, prevAffinityMask);
 }

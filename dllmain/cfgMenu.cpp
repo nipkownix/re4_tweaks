@@ -1345,6 +1345,19 @@ void cfgMenuRender()
 						ImGui::TextWrapped("This fix makes QTEs that involve rapid button presses much more forgiving.");
 					}
 
+					// FixSoundRepeat
+					if ((OptionsFilter.PassFilter("FixSoundRepeat") && OptionsFilter.IsActive()) || !OptionsFilter.IsActive())
+					{
+						ImGui_ColumnSwitch();
+
+						re4t::cfg->HasUnsavedChanges |= ImGui::Checkbox("FixSoundRepeat", &re4t::cfg->bFixSoundRepeat);
+
+						ImGui_ItemSeparator();
+
+						ImGui::Dummy(ImVec2(10, 10 * esHook._cur_monitor_dpi));
+						ImGui::TextWrapped("Fixes sounds from animations (footsteps, door kicks, player kicks, etc.) playing several times in a row when using framerates above 30FPS.");
+					}
+
 					// FixAshleyBustPhysics
 					if ((OptionsFilter.PassFilter("FixAshleyBustPhysics") && OptionsFilter.IsActive()) || !OptionsFilter.IsActive())
 					{
@@ -1374,6 +1387,34 @@ void cfgMenuRender()
 						ImGui::Dummy(ImVec2(10, 10 * esHook._cur_monitor_dpi));
 						ImGui::TextWrapped("Replaces older math functions in the game with much more optimized equivalents.");
 						ImGui::TextWrapped("Experimental, can hopefully improve framerate in some areas that had dips.");
+					}
+
+					// FrameRateOverride
+					if ((OptionsFilter.PassFilter("FrameRateOverride") && OptionsFilter.IsActive()) || !OptionsFilter.IsActive())
+					{
+						ImGui_ColumnSwitch();
+
+						static const int fpsValues[] = { 0, 30, 60, 120 };
+						static const char* fpsNames[] = { "Game default (config.ini)", "30 FPS", "60 FPS", "120 FPS" };
+						int fpsIdx = 0;
+						for (int i = 0; i < 4; i++)
+							if (fpsValues[i] == re4t::cfg->iFrameRateOverride)
+								fpsIdx = i;
+
+						ImGui::PushItemWidth(220.0f * esHook._cur_monitor_dpi);
+						if (ImGui::Combo("FrameRateOverride", &fpsIdx, fpsNames, 4))
+						{
+							re4t::cfg->iFrameRateOverride = fpsValues[fpsIdx];
+							re4t::cfg->HasUnsavedChanges = true;
+							ApplyFrameRateOverride(); // takes effect immediately
+						}
+						ImGui::PopItemWidth();
+
+						ImGui_ItemSeparator();
+
+						ImGui::Dummy(ImVec2(10, 10 * esHook._cur_monitor_dpi));
+						ImGui::TextWrapped("Sets the frame rate the game runs at, instead of the \"variableframerate\" value in the game's config.ini.");
+						ImGui::TextWrapped("30 and 60 FPS behave exactly as before. 120 FPS is new and still experimental. Applies immediately; save to keep it for the next launch.");
 					}
 
 					// ReplaceFramelimiter

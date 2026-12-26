@@ -52,6 +52,7 @@ namespace re4t
 
 // Hotkey bindings and parsing
 bool ParseConsoleKeyCombo(std::string_view in_combo);
+bool ParseCycleFrameRateKeyCombo(std::string_view in_combo);
 bool ParseConfigMenuKeyCombo(std::string_view in_combo);
 bool ParseMouseTurnModifierCombo(std::string_view in_combo);
 bool ParseToolMenuKeyCombo(std::string_view in_combo);

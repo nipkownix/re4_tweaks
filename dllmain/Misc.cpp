@@ -987,8 +987,8 @@ void re4t::init::Misc()
 		spd::log()->info("AllowMafiaLeonCutscenes enabled");
 	}
 
-	// Check if the game is running at a valid frame rate
-	if (!re4t::cfg->bIgnoreFPSWarning)
+	// Check if the game is running at a valid frame rate (also needed to apply FrameRateOverride)
+	if (!re4t::cfg->bIgnoreFPSWarning || re4t::cfg->iFrameRateOverride != 0)
 	{
 		// Hook function to read the FPS value from config.ini
 		auto pattern = hook::pattern("89 0D ? ? ? ? 0F 95 ? 88 15 ? ? ? ? D9 1D ? ? ? ? A3 ? ? ? ? DB 46 ? D9 1D ? ? ? ? 8B 4E ? 89 0D ? ? ? ? 8B 4D ? 5E");
@@ -1003,10 +1003,20 @@ void re4t::init::Misc()
 				con.log("Config.ini frame rate = %d", intIniFPS);
 				#endif
 
-				if (intIniFPS != 30 && intIniFPS != 60) {
+				if (re4t::cfg->iFrameRateOverride != 0) {
+					// User picked a frame rate in re4_tweaks, use it instead of config.ini
+					SetGameVariableFrameRate(re4t::cfg->iFrameRateOverride);
+				}
+				else if (re4t::cfg->bIgnoreFPSWarning) {
+					// Warning disabled, use .ini FPS value untouched
+					SetGameVariableFrameRate(intIniFPS);
+				}
+				else if (intIniFPS != 30 && intIniFPS != 60 && intIniFPS != 120) {
 
 					// Calculate new fps
-					if (intIniFPS > 45)
+					if (intIniFPS > 90)
+						intNewFPS = 120;
+					else if (intIniFPS > 45)
 						intNewFPS = 60;
 					else
 						intNewFPS = 30;
@@ -1014,7 +1024,7 @@ void re4t::init::Misc()
 					// Show warning
 					std::string Msg = "ERROR: Invalid frame rate detected\n\nYour game appears to be configured to run at " + std::to_string(intIniFPS) +
 						" FPS, which isn't supported and will break multiple aspects of the game.\nThis could mean you edited the game's \"config.ini\" file" +
-						" and changed the \"variableframerate\" value to something other than 30 or 60.\n\nTo prevent the problems mentioned, re4_tweaks automatically" +
+						" and changed the \"variableframerate\" value to something other than 30, 60 or 120.\n\nTo prevent the problems mentioned, re4_tweaks automatically" +
 						" changed the FPS to " + std::to_string(intNewFPS) + ".\n\nThis warning and the automatic change can be disabled by editing re4_tweaks' .ini file.";
 
 					MessageBoxA(NULL, Msg.c_str(), "re4_tweaks", MB_ICONERROR | MB_SYSTEMMODAL | MB_SETFOREGROUND);
@@ -1031,6 +1041,9 @@ void re4t::init::Misc()
 	}
 	else
 		spd::log()->info("User decided to ignore the FPS warning!");
+
+	if (re4t::cfg->iFrameRateOverride != 0)
+		spd::log()->info("FrameRateOverride -> Game will run at {} FPS", re4t::cfg->iFrameRateOverride);
 
 	// Add screenshake effect to scoped rifle shots
 	{

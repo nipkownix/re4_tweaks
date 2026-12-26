@@ -3,6 +3,8 @@
 #include "ConsoleWnd.h"
 #include "SDK/filter00.h"
 #include "Sections.h"
+#include "Settings.h"
+#include "input.hpp"
 #include <deque>
 
 std::string gameVersion;
@@ -406,6 +408,52 @@ INIConfig* g_INIConfig()
 		return nullptr;
 
 	return INIConfig_ptr;
+}
+
+// Applies re4t::cfg->iFrameRateOverride to the running game right away.
+// The game's framelimiter, deltaTime and input code all read the variable every frame, so no restart is needed.
+// An override of 0 puts back the value that was read from the game's config.ini.
+void ApplyFrameRateOverride()
+{
+	int rate = re4t::cfg->iFrameRateOverride;
+	if (rate == 0)
+	{
+		INIConfig* ini = g_INIConfig();
+		rate = ini ? ini->variableframerate : 60;
+
+		if (!re4t::cfg->bIgnoreFPSWarning && rate != 30 && rate != 60 && rate != 120)
+			rate = rate > 90 ? 120 : (rate > 45 ? 60 : 30); // same snapping the startup check does
+	}
+
+	if (rate <= 0)
+		return;
+
+	if (GetGameVariableFrameRate() != rate)
+	{
+		SetGameVariableFrameRate(rate);
+		spd::log()->info("{} -> Frame rate changed to {} FPS", __FUNCTION__, rate);
+	}
+}
+
+std::vector<uint32_t> CycleFrameRateCombo;
+
+bool ParseCycleFrameRateKeyCombo(std::string_view in_combo)
+{
+	if (in_combo.empty())
+		return false;
+
+	CycleFrameRateCombo.clear();
+	CycleFrameRateCombo = re4t::cfg->ParseKeyCombo(in_combo);
+
+	pInput->register_hotkey({ []() {
+		// 30 -> 60 -> 120 -> 30
+		int cur = GetGameVariableFrameRate();
+		re4t::cfg->iFrameRateOverride = (cur < 60) ? 60 : (cur < 120 ? 120 : 30);
+		re4t::cfg->HasUnsavedChanges = true;
+		ApplyFrameRateOverride();
+	}, &CycleFrameRateCombo });
+
+	return CycleFrameRateCombo.size() > 0;
 }
 
 int CurrentFrameRate()
