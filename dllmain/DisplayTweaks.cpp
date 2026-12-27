@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include "Game.h"
 #include "Settings.h"
 #include <timeapi.h>
+#include <tlhelp32.h>
 
 uintptr_t ptrGXCopyTex;
 uintptr_t ptrAfterItemExamineHook;
@@ -305,8 +307,164 @@ static void EventWatch_Update()
 	}
 }
 
+// Debug (VerboseLog): watchdog for soft locks. If the frame limiter is not reached for a few seconds, logs where the main
+// thread is (registers and code addresses found on its stack), once a second while it stays stuck.
+static volatile LONG s_wdTicks = 0;
+static HANDLE s_wdMainThread = nullptr;
+
+static DWORD WINAPI Watchdog_Thread(LPVOID)
+{
+	// Samples where the main thread is. Automatically when the frame limiter has not been reached for 3 seconds
+	// (a hang), or on demand with the End key (a soft lock where frames still run): 60 samples over ~1.5 seconds.
+	LONG last = s_wdTicks;
+	int still = 0, bursts = 0;
+	bool endWasDown = false;
+	for (;;)
+	{
+		Sleep(100);
+		const bool endDown = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+		bool burst = endDown && !endWasDown;
+		endWasDown = endDown;
+
+		static int counter = 0;
+		if (++counter >= 10)
+		{
+			counter = 0;
+			const LONG now = s_wdTicks;
+			if (now != last) { last = now; still = 0; }
+			else if (++still >= 3 && still % 3 == 0)
+				burst = true;
+		}
+		if (!burst || bursts >= 30 || !s_wdMainThread)
+			continue;
+		bursts++;
+
+		struct Sample { uint32_t eip; int n; std::string via; };
+		std::vector<Sample> samples;
+		for (int i = 0; i < 60; i++)
+		{
+			if (SuspendThread(s_wdMainThread) != (DWORD)-1)
+			{
+				CONTEXT ctx = {};
+				ctx.ContextFlags = CONTEXT_FULL;
+				if (GetThreadContext(s_wdMainThread, &ctx))
+				{
+					std::string callers;
+					const uint32_t* stack = (const uint32_t*)ctx.Esp;
+					int found = 0;
+					for (int j = 0; j < 400 && found < 8; j++)
+					{
+						uint32_t v = 0;
+						if (!ReadProcessMemory(GetCurrentProcess(), stack + j, &v, 4, nullptr))
+							break;
+						if (v < 0x401000 || v > 0xB00000)
+							continue;
+						uint8_t b[6] = {};
+						if (!ReadProcessMemory(GetCurrentProcess(), (void*)(uintptr_t)(v - 6), b, 6, nullptr))
+							continue;
+						if (b[1] == 0xE8 || b[0] == 0xFF || b[4] == 0xFF)
+						{
+							callers += fmt::format("{:x} ", v);
+							found++;
+						}
+					}
+					bool seen = false;
+					for (auto& sm : samples)
+						if (sm.eip == ctx.Eip && sm.via == callers) { sm.n++; seen = true; break; }
+					if (!seen)
+						samples.push_back({ ctx.Eip, 1, callers });
+				}
+				ResumeThread(s_wdMainThread);
+			}
+			Sleep(25);
+		}
+		// All other threads of the process: a few rounds of samples each, one line per thread
+		{
+			struct TSample { DWORD tid; std::vector<uint32_t> eips; std::string via; };
+			std::vector<TSample> threads;
+			HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+			if (snap != INVALID_HANDLE_VALUE)
+			{
+				THREADENTRY32 te = { sizeof(te) };
+				const DWORD myPid = GetCurrentProcessId(), myTid = GetCurrentThreadId(), mainTid = GetThreadId(s_wdMainThread);
+				for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+					if (te.th32OwnerProcessID == myPid && te.th32ThreadID != myTid)
+						threads.push_back({ te.th32ThreadID, {}, "" });
+				CloseHandle(snap);
+				for (auto& t : threads)
+				{
+					HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, t.tid);
+					if (!h)
+						continue;
+					for (int r = 0; r < 6; r++)
+					{
+						if (SuspendThread(h) != (DWORD)-1)
+						{
+							CONTEXT ctx = {};
+							ctx.ContextFlags = CONTEXT_FULL;
+							if (GetThreadContext(h, &ctx))
+							{
+								t.eips.push_back(ctx.Eip);
+								if (t.via.empty())
+								{
+									const uint32_t* stack = (const uint32_t*)ctx.Esp;
+									int found = 0;
+									for (int j = 0; j < 300 && found < 6; j++)
+									{
+										uint32_t v = 0;
+										if (!ReadProcessMemory(GetCurrentProcess(), stack + j, &v, 4, nullptr))
+											break;
+										if (v < 0x401000 || v > 0xB00000)
+											continue;
+										uint8_t b[6] = {};
+										if (ReadProcessMemory(GetCurrentProcess(), (void*)(uintptr_t)(v - 6), b, 6, nullptr) && (b[1] == 0xE8 || b[0] == 0xFF || b[4] == 0xFF))
+										{
+											t.via += fmt::format("{:x} ", v);
+											found++;
+										}
+									}
+								}
+							}
+							ResumeThread(h);
+						}
+						Sleep(8);
+					}
+					CloseHandle(h);
+				}
+				for (auto& t : threads)
+				{
+					if (t.eips.empty())
+						continue;
+					std::string e;
+					for (auto v : t.eips)
+						e += fmt::format("{:x} ", v);
+					spd::log()->info("[Watchdog]   thread {}{} | eips {}| via {}", t.tid, t.tid == mainTid ? " (main)" : "", e, t.via);
+				}
+			}
+		}
+
+		std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) { return a.n > b.n; });
+		spd::log()->info("[Watchdog] burst {} | frame {} fps {} | {} distinct positions", bursts, GlobalPtr() ? (int)GlobalPtr()->frameCounter_530C : -1, GetGameVariableFrameRate(), samples.size());
+		for (size_t i = 0; i < samples.size() && i < 12; i++)
+			spd::log()->info("[Watchdog]   {:2} x eip {:x} | via {}", samples[i].n, samples[i].eip, samples[i].via);
+	}
+	return 0;
+}
+
 void Framelimiter_Hook(uint8_t isAliveEvt_result)
 {
+	if (re4t::cfg->bVerboseLog)
+	{
+		static bool wdStarted = false;
+		if (!wdStarted)
+		{
+			wdStarted = true;
+			DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_wdMainThread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+			CreateThread(nullptr, 0, Watchdog_Thread, nullptr, 0, nullptr);
+		}
+		InterlockedIncrement(&s_wdTicks);
+	}
+
 	// Change thread to core 0 before running QueryPerformance* funcs, game does this, so guess we should too
 	HANDLE curThread = GetCurrentThread();
 	DWORD_PTR prevAffinityMask = SetThreadAffinityMask(curThread, 0);
@@ -327,6 +485,9 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 
 		framelimiterInited = true;
 	}
+
+	void ApplyPendingFrameRateOverride(); // Game.cpp
+	ApplyPendingFrameRateOverride();
 
 	int gameFramerate = GetGameVariableFrameRate();
 
