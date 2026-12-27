@@ -559,6 +559,9 @@ void Framelimiter_Hook(uint8_t isAliveEvt_result)
 
 	GlobalPtr()->deltaTime_70 = float((timeElapsed / 1000) * 30.0);
 
+	void CorpseSinkFix_Update(); // FrameRateFixes.cpp
+	CorpseSinkFix_Update();
+
 	BinocularZoomFix();
 
 	// Debug aid for finding frame rate dependent game states (menus, pause, etc), enabled by VerboseLog

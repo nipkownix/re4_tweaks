@@ -792,6 +792,100 @@ static void SePlay_InstallTrace()
 
 }
 
+// Dead enemy dissolve (the sink): every tick the body is moved down by a fixed 6.0 and its fade is lowered by a fixed
+// amount, while the timers around them already use deltaTime. The sink then lasts the right time but goes 2x (60) and
+// 4x (120) too far, which also shows on slopes. Every enemy type has its own copy of this code. Each "fsubl [constant]"
+// is pointed at a copy of the constant that gets multiplied by deltaTime every frame.
+struct CorpseConst
+{
+	uint32_t origAddr;
+	double base;
+	double scaled;
+};
+static CorpseConst s_corpseConsts[16];
+static int s_corpseConstCount = 0;
+
+void CorpseSinkFix_Update()
+{
+	const double dt = GlobalPtr()->deltaTime_70;
+	for (int i = 0; i < s_corpseConstCount; i++)
+		s_corpseConsts[i].scaled = s_corpseConsts[i].base * dt;
+}
+
+static int CorpseSinkFix_Patch(const char* name, const char* pattern, int operandOffset)
+{
+	auto pat = hook::pattern(pattern);
+	int patched = 0;
+	for (size_t i = 0; i < pat.size(); i++)
+	{
+		uint8_t* operand = pat.get(i).get<uint8_t>(operandOffset);
+		const uint32_t orig = *(uint32_t*)operand;
+
+		CorpseConst* c = nullptr;
+		for (int k = 0; k < s_corpseConstCount; k++)
+			if (s_corpseConsts[k].origAddr == orig)
+				c = &s_corpseConsts[k];
+		if (!c)
+		{
+			if (s_corpseConstCount >= 16)
+				continue;
+			c = &s_corpseConsts[s_corpseConstCount++];
+			c->origAddr = orig;
+			c->base = *(const double*)(uintptr_t)orig;
+			c->scaled = c->base;
+		}
+
+		injector::WriteMemory<uint32_t>(operand, (uint32_t)(uintptr_t)&c->scaled, true);
+		patched++;
+	}
+	spd::log()->info("{} -> {}: {} site(s) scaled by deltaTime", __FUNCTION__, name, patched);
+	return patched;
+}
+
+static void CorpseSinkFix()
+{
+	// y -= 6.0 ; (flds 0x98(%esi) ; fsubl [6.0] ; fstps 0x98(%esi))
+	CorpseSinkFix_Patch("corpse sink", "D9 86 98 00 00 00 DC 25 18 E5 B0 00 D9 9E 98 00 00 00", 8);
+	// fade -= amount ; (fsubl [amount] ; fstps 8(%ebp) ; flds 8(%ebp) ; fsts fade(%esi) ; fcompl [0.1])
+	CorpseSinkFix_Patch("corpse fade", "DC 25 ? ? ? ? D9 5D 08 D9 45 08 D9 96 ? ? ? ? DC 1D 18 D7 B0 00", 2);
+}
+
+// Enemy slope/ground physics (sub-function of the enemy update, called once per tick for every enemy). It smooths several
+// values with fixed per-tick factors (x * 0.9 + y * 0.1 and similar) and adds the result to the body position, so at 60
+// and 120 FPS bodies and ragdolls slide down slopes 4x to 16x too far. Run it once per 30 FPS step like the game does at 30.
+static void(__fastcall* EmSlopeMove_orig)(void* thisPtr, void* edx) = nullptr;
+
+static void __fastcall EmSlopeMove_Hook(void* thisPtr, void* edx)
+{
+	const int interval = CurrentFrameRate() / 30;
+	if (interval > 1 && (GlobalPtr()->frameCounter_530C % interval) != 0)
+		return;
+
+	// The routine counts a timer down by deltaTime_70 on every call (the slide stops when the timer reaches 0). Since it now runs only
+	// once per 30 FPS step, give it the whole step as its delta time, or the timer runs 2x/4x too slowly and bodies slide too long.
+	const float savedDelta = GlobalPtr()->deltaTime_70;
+	if (interval > 1)
+		GlobalPtr()->deltaTime_70 = savedDelta * interval;
+	EmSlopeMove_orig(thisPtr, edx);
+	GlobalPtr()->deltaTime_70 = savedDelta;
+}
+
+static void EmSlopeMoveFix()
+{
+	auto pattern = hook::pattern("E8 ? ? ? ? E8 ? ? ? ? 8B CE E8 ? ? ? ? 8B CE E8 ? ? ? ? 8B CE E8 ? ? ? ? E8");
+	if (pattern.size() != 1)
+	{
+		spd::log()->info("{} -> enemy slope physics fix NOT applied (pattern matches: {})", __FUNCTION__, pattern.size());
+		return;
+	}
+
+	uint8_t* call = pattern.get(0).get<uint8_t>(12);
+	// the call goes straight to the function (not through a jump thunk)
+	EmSlopeMove_orig = (void(__fastcall*)(void*, void*))injector::GetBranchDestination(call).as_int();
+	InjectHook(call, EmSlopeMove_Hook, HookType::Call);
+	spd::log()->info("{} -> enemy slope physics runs once per 30 FPS step", __FUNCTION__);
+}
+
 void re4t::init::FrameRateFixes()
 {
 	// Fix the speed of falling items
@@ -2405,6 +2499,8 @@ void re4t::init::FrameRateFixes()
 			spd::log()->info("{} -> 120FPS options screen frame rate table lookup fix NOT applied (pattern not found)", __FUNCTION__);
 	}
 
+	CorpseSinkFix();
+	EmSlopeMoveFix();
 	HitSoundOnce_Install();
 	AnimEventRepeatFix(); // replaces the old SeConsume_Install() sound filter
 	DoorSpeedFix();
