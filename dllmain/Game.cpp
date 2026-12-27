@@ -413,6 +413,7 @@ INIConfig* g_INIConfig()
 // Applies re4t::cfg->iFrameRateOverride to the running game right away.
 // The game's framelimiter, deltaTime and input code all read the variable every frame, so no restart is needed.
 // An override of 0 puts back the value that was read from the game's config.ini.
+static bool bFrameRateChangePending = false;
 void ApplyFrameRateOverride()
 {
 	int rate = re4t::cfg->iFrameRateOverride;
@@ -428,11 +429,30 @@ void ApplyFrameRateOverride()
 	if (rate <= 0)
 		return;
 
+	// WORKAROUND/HACK: the real cause of the deadlock is not known yet.
+	// Changing the rate on a paused screen (menus, load screen) and then starting a load deadlocks the game:
+	// every thread ends up waiting. Until that is understood, hold the change until gameplay is running again.
+	if (GetGameVariableFrameRate() != rate && GlobalPtr() && GlobalPtr()->flags_STOP_0_170[0] != 0)
+	{
+		if (!bFrameRateChangePending)
+			spd::log()->info("{} -> Frame rate change to {} FPS held until the game is unpaused", __FUNCTION__, rate);
+		bFrameRateChangePending = true;
+		return;
+	}
+	bFrameRateChangePending = false;
+
 	if (GetGameVariableFrameRate() != rate)
 	{
 		SetGameVariableFrameRate(rate);
 		spd::log()->info("{} -> Frame rate changed to {} FPS", __FUNCTION__, rate);
 	}
+}
+
+// Called every frame from the frame limiter
+void ApplyPendingFrameRateOverride()
+{
+	if (bFrameRateChangePending && GlobalPtr() && GlobalPtr()->flags_STOP_0_170[0] == 0)
+		ApplyFrameRateOverride();
 }
 
 std::vector<uint32_t> CycleFrameRateCombo;

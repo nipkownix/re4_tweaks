@@ -387,23 +387,54 @@ static SiteGuardState s_siteGuards[64];
 static int s_siteGuardCount = 0;
 static SeQueueFn s_siteGuardOrig = nullptr;
 
-static int __cdecl SiteGuard_Hook(int a1, int a2, int a3, int a4, int a5, int a6)
+// Decides whether this request repeats the previous one from the same call site within the same animation frame
+static bool __cdecl SiteGuard_ShouldDrop(uintptr_t ret, int cue)
 {
-	const uintptr_t ret = (uintptr_t)_ReturnAddress();
+	if (!re4t::cfg->bFixSoundRepeat)
+		return false;
+
 	SiteGuardState* st = nullptr;
 	for (int i = 0; i < s_siteGuardCount; i++)
 		if (s_siteGuards[i].ret == ret) { st = &s_siteGuards[i]; break; }
+	if (!st)
+		return false;
 
-	if (st && re4t::cfg->bFixSoundRepeat)
+	const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
+	const uint32_t window = CurrentFrameRate() / 30;
+	const bool drop = window > 1 && st->lastCue == cue && frame > st->lastFrame && frame - st->lastFrame < window;
+	if (!drop)
 	{
-		const uint32_t frame = (uint32_t)GlobalPtr()->frameCounter_530C;
-		const uint32_t window = CurrentFrameRate() / 30;
-		if (window > 1 && st->lastCue == a2 && frame > st->lastFrame && frame - st->lastFrame < window)
-			return 0;
 		st->lastFrame = frame;
-		st->lastCue = a2;
+		st->lastCue = cue;
 	}
-	return s_siteGuardOrig(a1, a2, a3, a4, a5, a6);
+	return drop;
+}
+
+// Transparent: some callers pass more than six arguments, so the stack is left exactly as the caller built it. A dropped
+// request returns 0 without running the queue function (the caller removes its own arguments).
+static volatile uint8_t s_siteGuardDrop = 0;
+static void __declspec(naked) SiteGuard_Stub()
+{
+	__asm
+	{
+		pushad
+		pushfd
+		mov eax, [esp + 0x24]     // return address
+		mov ecx, [esp + 0x24 + 8] // second argument (the cue)
+		push ecx
+		push eax
+		call SiteGuard_ShouldDrop
+		add esp, 8
+		mov byte ptr[s_siteGuardDrop], al
+		popfd
+		popad
+		cmp byte ptr[s_siteGuardDrop], 0
+		jne dropped
+		jmp dword ptr[s_siteGuardOrig]
+	dropped:
+		xor eax, eax
+		ret
+	}
 }
 
 static void SiteGuard_Install(const char* name, const char* pat, int callOffset)
@@ -420,7 +451,7 @@ static void SiteGuard_Install(const char* name, const char* pat, int callOffset)
 		if (!s_siteGuardOrig || dest != s_siteGuardOrig)
 			return;
 		s_siteGuards[s_siteGuardCount++] = { (uintptr_t)(call + 5), 0, -1 };
-		injector::MakeCALL(call, SiteGuard_Hook, true);
+		injector::MakeCALL(call, SiteGuard_Stub, true);
 		applied++;
 	});
 	spd::log()->info("SiteGuard {} -> {} call site(s) guarded", name, applied);
@@ -436,6 +467,14 @@ static void HitSoundOnce_Install()
 	SiteGuard_Install("locked door", "6A 5D 6A 06 E8 ? ? ? ? 83 C4 18 C7 86 FC 00 00 00 01 05 00 00", 4);
 	// The sound just before it in the same door routine (bank 1), also queued every tick
 	SiteGuard_Install("locked door knock", "6A 01 E8 ? ? ? ? 83 C4 18 83 BE 34 08 00 00 00", 2);
+	// Metal double doors: the door routine's bank 1 sound (kick), queued every tick
+	SiteGuard_Install("metal door", "6A 01 E8 ? ? ? ? 83 C4 18 8B 93 3C 08 00 00 C6 82 46 08 00 00 01", 2);
+	// Merchant cloak opening (bank 5, cue 5); this call passes more than six arguments
+	SiteGuard_Install("merchant cloak", "6A 05 6A 05 E8 ? ? ? ? 83 C4 40 6A 00 57 E8", 4);
+	// Bank 8 cue 0x86 (emitter on the object, +0x94), queued on 3 frames in a row at 120 FPS during the merchant cloak scene
+	SiteGuard_Install("bank 8 cue 0x86", "68 86 00 00 00 6A 08 E8 ? ? ? ?", 7);
+	// Door pushed open slowly (bank 1, cues 0x41/0x42 share this call), queued on consecutive frames at 120 FPS
+	SiteGuard_Install("door push open", "6A 01 E8 ? ? ? ? 89 86 40 08 00 00 83 C4 18 88 9E 46 08 00 00", 2);
 	// Ladder kick / fall sounds (bank 6, cues 0x40, 0x42, 0x43, 0x44)
 	SiteGuard_Install("ladder 0x40", "6A 40 6A 06 E8 ? ? ? ?", 4);
 	SiteGuard_Install("ladder 0x42", "6A 42 6A 06 E8 ? ? ? ?", 4);
