@@ -250,6 +250,10 @@ void re4t::init::MultithreadFix()
 	spd::log()->info("MultithreadFix applied");
 }
 
+// AspectRatioTweaks.cpp
+extern bool bIs4by3;
+float KeepHorizontalFOV(float fFovy);
+
 void re4t::init::DisplayTweaks()
 {
 	re4t::init::DisplayModeFix();
@@ -298,6 +302,9 @@ void re4t::init::DisplayTweaks()
 
 				if (re4t::cfg->fFOVAdditional > 0.0f)
 					FOV += re4t::cfg->fFOVAdditional;
+
+				if (bIs4by3 && re4t::cfg->bKeepHorizontalFOV4by3)
+					FOV = KeepHorizontalFOV(FOV);
 
 				_asm {fld FOV}
 

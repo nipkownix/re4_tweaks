@@ -11,6 +11,8 @@ A project designed to fix and tweak the "UHD" port of Resident Evil 4 on [Steam]
 
  * **Remove black bars in 16:10** - Removes top and bottom black bars that are present when playing in 16:10. Will crop a few pixels from each side of the screen.
 
+ * **Remove black bars in 4:3** - Removes top and bottom black bars that are present when playing in 4:3 or 5:4. The game fills the screen, while menus and text keep their 16:9 shape so nothing gets cut off.
+
  * **Fix DPI scale** - Forces game to run at normal 100% DPI scaling, fixes resolution issues for players that have above 100% DPI scaling set.
 
  * **Disable V-Sync** - Forces V-Sync to be disabled. For some reason the vanilla game doesn't provide a functional way to do this.

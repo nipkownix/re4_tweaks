@@ -128,6 +128,8 @@ void ReadSettingsIni(std::wstring ini_path, setType type)
 		re4t::cfg->bStretchFullscreenImages = ini.getBool("DISPLAY", "StretchFullscreenImages", re4t::cfg->bStretchFullscreenImages);
 		re4t::cfg->bStretchVideos = ini.getBool("DISPLAY", "StretchVideos", re4t::cfg->bStretchVideos);
 		re4t::cfg->bRemove16by10BlackBars = ini.getBool("DISPLAY", "Remove16by10BlackBars", re4t::cfg->bRemove16by10BlackBars);
+		re4t::cfg->bRemove4by3BlackBars = ini.getBool("DISPLAY", "Remove4by3BlackBars", re4t::cfg->bRemove4by3BlackBars);
+		re4t::cfg->bKeepHorizontalFOV4by3 = ini.getBool("DISPLAY", "KeepHorizontalFOV4by3", re4t::cfg->bKeepHorizontalFOV4by3);
 
 		re4t::cfg->bFixDPIScale = ini.getBool("DISPLAY", "FixDPIScale", re4t::cfg->bFixDPIScale);
 		re4t::cfg->bFixDisplayMode = ini.getBool("DISPLAY", "FixDisplayMode", re4t::cfg->bFixDisplayMode);
@@ -605,6 +607,8 @@ void re4t_cfg::WriteSettings(bool trainerOnly)
 		ini.setBool("DISPLAY", "StretchFullscreenImages", re4t::cfg->bStretchFullscreenImages);
 		ini.setBool("DISPLAY", "StretchVideos", re4t::cfg->bStretchVideos);
 		ini.setBool("DISPLAY", "Remove16by10BlackBars", re4t::cfg->bRemove16by10BlackBars);
+		ini.setBool("DISPLAY", "Remove4by3BlackBars", re4t::cfg->bRemove4by3BlackBars);
+		ini.setBool("DISPLAY", "KeepHorizontalFOV4by3", re4t::cfg->bKeepHorizontalFOV4by3);
 		ini.setBool("DISPLAY", "FixDPIScale", re4t::cfg->bFixDPIScale);
 		ini.setBool("DISPLAY", "FixDisplayMode", re4t::cfg->bFixDisplayMode);
 		ini.setBool("DISPLAY", "OnlyShowHighestRefreshRates", re4t::cfg->bOnlyShowHighestRefreshRates);
@@ -951,6 +955,8 @@ void re4t_cfg::LogSettings()
 	spd::log()->info("| {:<30} | {:>15} |", "StretchFullscreenImages", re4t::cfg->bStretchFullscreenImages ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "StretchVideos", re4t::cfg->bStretchVideos ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "Remove16by10BlackBars", re4t::cfg->bRemove16by10BlackBars ? "true" : "false");
+	spd::log()->info("| {:<30} | {:>15} |", "Remove4by3BlackBars", re4t::cfg->bRemove4by3BlackBars ? "true" : "false");
+	spd::log()->info("| {:<30} | {:>15} |", "KeepHorizontalFOV4by3", re4t::cfg->bKeepHorizontalFOV4by3 ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "FixDPIScale", re4t::cfg->bFixDPIScale ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "FixDisplayMode", re4t::cfg->bFixDisplayMode ? "true" : "false");
 	spd::log()->info("| {:<30} | {:>15} |", "OnlyShowHighestRefreshRates", re4t::cfg->bOnlyShowHighestRefreshRates ? "true" : "false");

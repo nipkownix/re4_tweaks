@@ -132,6 +132,20 @@ void OffsetHUD()
 	IdSysPtr()->unitPtr(0u, IDC_LIFE_METER)->pos0_94.y = fDefaultHUDPosY + re4t::cfg->fHUDOffsetY;
 }
 
+// The 4:3 image is taller than the 16:9 area the HUD was made for, so move it down to the corner of the screen
+void LowerHUD(bool bLower)
+{
+	if (!IdSysPtr()->setCk(IDC_LIFE_METER))
+		return;
+
+	float fPosY = fDefaultHUDPosY + (re4t::cfg->bRepositionHUD ? re4t::cfg->fHUDOffsetY : 0.0f);
+
+	if (bLower)
+		fPosY -= ((640.0f / fGameDisplayAspectRatio) - 360.0f) / 2.0f;
+
+	IdSysPtr()->unitPtr(0u, IDC_LIFE_METER)->pos0_94.y = fPosY;
+}
+
 void re4t::HUDTweaks::UpdateHUDOffsets()
 {
 	if (IdSysPtr()->setCk(IDC_LIFE_METER))

@@ -35,6 +35,8 @@ public:
 	bool bStretchFullscreenImages = false;
 	bool bStretchVideos = false;
 	bool bRemove16by10BlackBars = true;
+	bool bRemove4by3BlackBars = true;
+	bool bKeepHorizontalFOV4by3 = true;
 	bool bFixDPIScale = true;
 	bool bFixDisplayMode = true;
 	bool bOnlyShowHighestRefreshRates = false;
