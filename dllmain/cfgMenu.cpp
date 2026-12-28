@@ -492,6 +492,19 @@ void cfgMenuRender()
 						re4t::cfg->HasUnsavedChanges |= ImGui::Checkbox("Remove16by10BlackBars", &re4t::cfg->bRemove16by10BlackBars);
 						ImGui::TextWrapped("Removes top and bottom black bars that are present when playing in 16:10. Will crop a few pixels from each side of the screen.");
 						ImGui::TextWrapped("(Change the resolution for this setting to take effect)");
+
+						ImGui::Spacing();
+
+						re4t::cfg->HasUnsavedChanges |= ImGui::Checkbox("Remove4by3BlackBars", &re4t::cfg->bRemove4by3BlackBars);
+						ImGui::TextWrapped("Removes top and bottom black bars that are present when playing in 4:3 or 5:4. Menus and text keep their 16:9 shape.");
+						ImGui::TextWrapped("(Change the resolution for this setting to take effect)");
+
+						ImGui::Spacing();
+
+						ImGui::BeginDisabled(!re4t::cfg->bRemove4by3BlackBars);
+						re4t::cfg->HasUnsavedChanges |= ImGui::Checkbox("KeepHorizontalFOV4by3", &re4t::cfg->bKeepHorizontalFOV4by3);
+						ImGui::TextWrapped("Shows as much to the left and right as in 16:9, by showing more above and below. If disabled, the sides are cropped instead.");
+						ImGui::EndDisabled();
 					}
 
 					// FixDPIScale
